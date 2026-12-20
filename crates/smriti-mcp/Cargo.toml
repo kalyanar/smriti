@@ -1,0 +1,19 @@
+[package]
+name = "smriti-mcp"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+description = "Smriti's MCP tools and JSON-RPC messages over the smriti-memory Db port: one copy for the local server and the Cloudflare object's wasm (docs/SPEC-DEPLOY.md)"
+
+[dependencies]
+smriti-memory = { path = "../memory", default-features = false, features = ["notes", "brain"] }
+serde_json = "1"
+
+[dev-dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+smriti-memory = { path = "../memory", default-features = false, features = ["notes", "brain", "native"] }
+
+[[example]]
+name = "scan_bench"
+required-features = []

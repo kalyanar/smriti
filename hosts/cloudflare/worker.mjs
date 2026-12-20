@@ -1,0 +1,542 @@
+// Smriti on your own Cloudflare account (docs/SPEC-DEPLOY.md). One Worker and, per person, one SQLite Durable Object that
+// runs smriti-mcp (the same tools as `smriti serve`) as wasm. Sign-in is OAuth 2.1 from @cloudflare/workers-oauth-provider;
+// this file only decides who may approve (the person who set SMRITI_OWNER_SECRET) and what an approval makes (scopes).
+// Nothing here runs on a timer: no cron, no alarm. An idle store wakes nothing.
+import { DurableObject } from "cloudflare:workers";
+import { OAuthAuthorizationServer, OAuthResourceServer, AuthorizationError, CimdFetchError } from "@cloudflare/workers-oauth-provider";
+import wasmModule from "./smriti.wasm";
+
+const SCOPES = ["smriti:read", "smriti:write", "smriti:admin"];
+const DAY_S = 86400;
+const OWNER = "owner"; // one person per deployment; the object's name
+/// Model units one alarm sends together.
+const BRAIN_PARALLEL = 6;
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+const CSP = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+const html = (body, status = 200, headers = {}) => new Response(body, { status, headers: { "content-type": "text/html; charset=utf-8",
+  "cache-control": "no-store", "content-security-policy": CSP, "x-content-type-options": "nosniff", "referrer-policy": "no-referrer", ...headers } });
+const json = (value, status = 200, headers = {}) => Response.json(value, { status, headers: { "cache-control": "no-store", ...headers } });
+const escape = (v) => String(v).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+
+// ---- model roles (docs/SPEC-DEPLOY.md 4) --------------------------------------------------------------------------------
+/// The embedding role: an OpenAI-compatible endpoint (SMRITI_EMBED_URL, SMRITI_EMBED_MODEL, secret SMRITI_EMBED_KEY), else
+/// a Workers AI binding (`AI`) with SMRITI_EMBED_MODEL, else off. Returns null when off or when the model fails, so a
+/// note is still stored and found by keyword.
+const queryCache = new Map(); // the last 256 query embeddings, by model and text (kept while the object is awake)
+async function embedText(env, text, isQuery = false) {
+  const model = env.SMRITI_EMBED_MODEL;
+  if (!model) return null;
+  const ck = `${model}\u0001${text}`;
+  if (isQuery && queryCache.has(ck)) return queryCache.get(ck);
+  const got = await embedCall(env, model, text);
+  if (got && isQuery) {
+    if (queryCache.size >= 256) queryCache.delete(queryCache.keys().next().value);
+    queryCache.set(ck, got);
+  }
+  return got;
+}
+/// Many texts embedded in one request (an OpenAI-compatible `input` list, or the binding's `text` list): `{model, vectors}` in the
+/// order of `texts`, or null when the model fails or answers with the wrong number of vectors.
+async function embedMany(env, texts) {
+  const model = env.SMRITI_EMBED_MODEL;
+  if (!model || !texts.length) return null;
+  try {
+    let vectors;
+    if (env.SMRITI_EMBED_URL) {
+      const r = await fetch(`${env.SMRITI_EMBED_URL.replace(/\/$/, "")}/embeddings`, { method: "POST", signal: AbortSignal.timeout(30000),
+        headers: { "content-type": "application/json", ...(env.SMRITI_EMBED_KEY ? { authorization: `Bearer ${env.SMRITI_EMBED_KEY}` } : {}) },
+        body: JSON.stringify({ model, input: texts }) });
+      if (!r.ok) throw new Error(`embeddings ${r.status}`);
+      const data = (await r.json()).data ?? [];
+      vectors = [...data].sort((a, b) => (a.index ?? 0) - (b.index ?? 0)).map((d) => d.embedding);
+    } else if (env.AI) {
+      vectors = (await env.AI.run(model, { text: texts })).data;
+    } else return null;
+    return Array.isArray(vectors) && vectors.length === texts.length && vectors.every((v) => Array.isArray(v) && v.length) ? { model, vectors } : null;
+  } catch (e) {
+    console.log(`embed failed: ${e?.message || e}`);
+    return null;
+  }
+}
+async function embedCall(env, model, text) {
+  try {
+    let vector;
+    if (env.SMRITI_EMBED_URL) {
+      const r = await fetch(`${env.SMRITI_EMBED_URL.replace(/\/$/, "")}/embeddings`, { method: "POST", signal: AbortSignal.timeout(15000),
+        headers: { "content-type": "application/json", ...(env.SMRITI_EMBED_KEY ? { authorization: `Bearer ${env.SMRITI_EMBED_KEY}` } : {}) },
+        body: JSON.stringify({ model, input: text }) });
+      if (!r.ok) throw new Error(`embeddings ${r.status}`);
+      vector = (await r.json()).data?.[0]?.embedding;
+    } else if (env.AI) {
+      vector = (await env.AI.run(model, { text: [text] })).data?.[0];
+    } else return null;
+    return Array.isArray(vector) && vector.length ? { model, vector } : null;
+  } catch (e) {
+    console.log(`embed failed: ${e?.message || e}`);
+    return null;
+  }
+}
+// A question may end "(Today is 2023/05/22 ...)": that aside names the day, it is not part of the search (mirrors answer::split_today in the wasm).
+function withoutToday(q) {
+  const t = q.trimEnd(), i = t.lastIndexOf("(Today is ");
+  if (i < 0 || !t.endsWith(")")) return q;
+  const m = /^(\d{4})[-\/](\d{2})[-\/](\d{2})/.exec(t.slice(i + 10, -1));
+  if (!m) return q;
+  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  const ok = mo >= 1 && mo <= 12 && d >= 1 && new Date(Date.UTC(y, mo - 1, d)).getUTCDate() === d;
+  const head = t.slice(0, i).trimEnd();
+  return ok && head ? head : q;
+}
+/// The text of a tool call that needs a vector (a query, or a note), if this call is one.
+function textToEmbed(body) {
+  let m;
+  try { m = JSON.parse(body); } catch { return null; }
+  if (m?.method !== "tools/call") return null;
+  const a = m.params?.arguments, name = m.params?.name;
+  if (name === "memory_remember" && Array.isArray(a?.notes)) {
+    const texts = a.notes.map((n) => (typeof n?.text === "string" ? n.text.slice(0, 8000) : ""));
+    return texts.length && texts.every((t) => t.trim()) ? { texts, query: false, answer: false } : null;
+  }
+  const t = name === "memory_search" ? a?.query : name === "memory_answer" ? a?.question : name === "memory_remember" || name === "memory_update" ? a?.text : null;
+  return typeof t === "string" && t.trim() ? { text: name === "memory_answer" ? withoutToday(t.slice(0, 8000)) : t.slice(0, 8000), question: t.slice(0, 8000), query: name === "memory_search" || name === "memory_answer", answer: name === "memory_answer" } : null;
+}
+
+/// The settings of a chat role. "chat" is SMRITI_CHAT_*. "brain" is SMRITI_BRAIN_URL / _MODEL / _KEY (the model that reads notes into
+/// facts, takes and contradictions): what it does not set it takes from the chat role, except that its own URL brings its own key and
+/// model (a key for one endpoint is never sent to another), so the brain can run on a cheap model and answers on a better one, or the
+/// reverse. SMRITI_BRAIN itself is only the on/off switch.
+function chatRole(env, role = "chat") {
+  if (role !== "brain") return { url: env.SMRITI_CHAT_URL, key: env.SMRITI_CHAT_KEY, model: env.SMRITI_CHAT_MODEL };
+  const url = env.SMRITI_BRAIN_URL || undefined;
+  if (url) return { url, key: env.SMRITI_BRAIN_KEY || undefined, model: env.SMRITI_BRAIN_MODEL || undefined };
+  return { url: env.SMRITI_CHAT_URL, key: env.SMRITI_CHAT_KEY, model: env.SMRITI_BRAIN_MODEL || env.SMRITI_CHAT_MODEL };
+}
+
+/// The chat role: an OpenAI-compatible endpoint (SMRITI_CHAT_URL, SMRITI_CHAT_MODEL, secret SMRITI_CHAT_KEY), else a Workers
+/// AI binding (`AI`) with SMRITI_CHAT_MODEL, else off (undefined). `role` "brain" reads the brain's settings (see chatRole).
+async function chatText(env, messages, maxTokens = 400, extras = {}, role = "chat") {
+  const { url, key, model } = chatRole(env, role);
+  if (!model) return undefined;
+  try {
+    if (url) {
+      const r = await fetch(`${url.replace(/\/$/, "")}/chat/completions`, { method: "POST", signal: AbortSignal.timeout(60000),
+        headers: { "content-type": "application/json", ...(key ? { authorization: `Bearer ${key}` } : {}) },
+        body: JSON.stringify({ model, messages, stream: false, temperature: 0, max_tokens: maxTokens, ...extras }) });
+      if (!r.ok) throw new Error(`chat ${r.status}`);
+      return (await r.json()).choices?.[0]?.message?.content ?? "";
+    }
+    if (env.AI) { // Workers AI answers `{response}` or, for newer models, an OpenAI-style `{choices}`
+      const opts = { messages, temperature: 0, max_tokens: maxTokens, ...extras }; // extras: the shared "no thinking" fields for this model
+      let r;
+      try { r = await env.AI.run(model, { ...opts, response_format: { type: "json_object" } }); } // JSON mode where the model has it
+      catch (e) { console.log(`chat: json mode refused (${e?.message || e}); plain`); r = await env.AI.run(model, opts); }
+      const u = r?.usage; // tokens only, never text: the proof reads them from the log
+      if (u) console.log(`chat usage: in ${u.prompt_tokens} out ${u.completion_tokens} reasoning ${u.completion_tokens_details?.reasoning_tokens ?? "n/a"}`);
+      const t = r?.response ?? r?.choices?.[0]?.message?.content ?? "";
+      return typeof t === "string" ? t : JSON.stringify(t); // JSON mode may hand back the object itself
+    }
+    return undefined;
+  } catch (e) {
+    console.log(`chat failed: ${e?.message || e}`);
+    return "";
+  }
+}
+
+// ---- the person's store: wasm over this object's SQLite ---------------------------------------------------------------
+class RollBack extends Error {}
+export class SmritiStore extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.instance = new WebAssembly.Instance(wasmModule, { env: this.imports() });
+    this.exports = this.instance.exports;
+  }
+  put(bytes) {
+    const ptr = this.exports.mem_alloc(bytes.length);
+    new Uint8Array(this.exports.memory.buffer, ptr, bytes.length).set(bytes);
+    return (BigInt(ptr) << 32n) | BigInt(bytes.length);
+  }
+  imports() {
+    const self = this;
+    const param = (p) => (p !== null && typeof p === "object" && typeof p.x === "string" ? Uint8Array.from(p.x.match(/../g) || [], (h) => parseInt(h, 16)).buffer : p);
+    const cell = (c) => (c instanceof ArrayBuffer ? { x: [...new Uint8Array(c)].map((b) => b.toString(16).padStart(2, "0")).join("") } : c);
+    return {
+      h_sql(ptr, len) {
+        const request = JSON.parse(dec.decode(new Uint8Array(self.exports.memory.buffer, ptr, len)));
+        let reply;
+        try {
+          const cursor = self.ctx.storage.sql.exec(request.q, ...request.p.map(param));
+          reply = { rows: [...cursor.raw()].map((row) => row.map(cell)) };
+        } catch (e) {
+          reply = { err: String(e) };
+        }
+        return self.put(enc.encode(JSON.stringify(reply)));
+      },
+      // One BLOB as raw bytes (the first column of the first row); -1: none or not a BLOB, -2: the store threw.
+      h_sql_blob(ptr, len) {
+        const request = JSON.parse(dec.decode(new Uint8Array(self.exports.memory.buffer, ptr, len)));
+        try {
+          const rows = [...self.ctx.storage.sql.exec(request.q, ...request.p.map(param)).raw()];
+          const cell = rows.length ? rows[0][0] : null;
+          return cell instanceof ArrayBuffer ? self.put(new Uint8Array(cell)) : -1n;
+        } catch (e) {
+          console.log(`blob read failed: ${e}`);
+          return -2n;
+        }
+      },
+      h_tx() {
+        try {
+          self.ctx.storage.transactionSync(() => { if (self.exports.tx_body() !== 0) throw new RollBack(); });
+          return 0;
+        } catch (e) {
+          if (e instanceof RollBack) return 1;
+          throw e;
+        }
+      },
+      h_now: () => Date.now(),
+      h_random(ptr, len) { crypto.getRandomValues(new Uint8Array(self.exports.memory.buffer, ptr, len)); },
+    };
+  }
+  /// One MCP message (or batch) for a caller with `scopes`. Returns the reply text, null for a notification, and, for
+  /// an erase, destroys the object's whole storage afterwards.
+  async rpc(scopes, body) {
+    const want = textToEmbed(body);
+    const e0 = performance.now();
+    const embed = want ? (want.texts ? await embedMany(this.env, want.texts) : await embedText(this.env, want.text, want.query)) : null;
+    let embedMs = performance.now() - e0;
+    const floor = Number(this.env.SMRITI_EMBED_FLOOR);
+    const common = { ...(this.env.SMRITI_BRAIN === "off" ? { brain: false } : {}), ...(embed ? { embed, dim: Math.min((embed.vector ?? embed.vectors[0]).length, 1024) } : {}), ...(Number.isFinite(floor) && this.env.SMRITI_EMBED_FLOOR ? { floor } : {}) };
+    let chat;
+    if (want?.answer) { // retrieval first (the wasm), then the model call (async, here), then the check (the wasm again)
+      const prep = this.#wasm({ op: "answer_prepare", question: want.question, ...common });
+      if (!prep.err && prep.notes > 0) { const c0 = performance.now(); chat = await chatText(this.env, prep.messages, 1200, this.#extras());
+        if (chat !== undefined && !this.#wasm({ op: "answer_ok", reply: chat }).ok) { console.log(`chat: reply of ${chat.length} chars not in the expected form, retrying once`); chat = await chatText(this.env, prep.messages, 1200, this.#extras()); }
+        if (this.env.SMRITI_TEST_OPS === "1") console.log(`answer-test: today=${JSON.stringify(/Today is [^.]*\./.exec(JSON.stringify(prep.messages))?.[0] ?? null)} reply=${JSON.stringify(chat)}`); // proofs only: never in a real run
+        embedMs += performance.now() - c0; }
+    }
+    const out = this.#wasm({ scopes, body, ...common, ...(chat !== undefined ? { chat } : {}) });
+    if (out.err) throw new Error(out.err);
+    if (out.erased) { await this.ctx.storage.deleteAll(); await this.ctx.storage.deleteAlarm(); }
+    // Work is queued only when a model is set and a note was stored without its vector: the alarm exists only then.
+    else {
+      if (out.backfill || (out.wrote && this.env.SMRITI_EMBED_MODEL && !embed)) await this.#arm(2000);
+      if (out.brain) await this.#arm(1000); // a note was ingested: the cycle is queued; with the queue empty there is no alarm
+    }
+    return { body: out.body, embedMs };
+  }
+  /// Proofs only (reached only through the SMRITI_TEST_OPS route): runs statements on the object's store, then has the wasm make its tables
+  /// again, as the next activation does, so a store seeded in an older form is upgraded.
+  testSql(text) {
+    try {
+      const list = JSON.parse(text).statements;
+      if (!Array.isArray(list)) return new Response('{"error":"statements required"}', { status: 400 });
+      for (const q of list) this.ctx.storage.sql.exec(String(q));
+      const r = this.#wasm({ op: "recreate" });
+      if (r.err) return new Response(JSON.stringify({ error: r.err }), { status: 400 });
+      return new Response('{"ok":true}');
+    } catch (e) {
+      return new Response(JSON.stringify({ error: String(e) }), { status: 400 });
+    }
+  }
+  #extras(role = "chat") { return this.#wasm({ op: "chat_extras", model: chatRole(this.env, role).model || "" }).extras ?? {}; }
+  #wasm(obj) { return this.#call(this.put(enc.encode(JSON.stringify(obj)))); }
+  async #arm(ms) {
+    // Proof only (SMRITI_SIM_PROD_ALARM, set by parity.sh): the deployed host reports the running alarm from getAlarm() inside the
+    // handler, so a re-arm that checks first is skipped there. The local workerd does not, which hid that bug; this makes it show.
+    if (this.env.SMRITI_SIM_PROD_ALARM && this.inAlarm) return;
+    if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + ms);
+  }
+  /// The backfill job: embeds up to 20 notes that lack a vector, then sets itself again only if work remains. With
+  /// nothing queued there is no alarm, so an idle store is never woken.
+  async alarm() {
+    this.inAlarm = true;
+    try { await this.#alarm(); } finally { this.inAlarm = false; }
+  }
+  async #alarm() {
+    let next = null;
+    if (this.env.SMRITI_BRAIN !== "off") {
+      const model = chatRole(this.env, "brain").model || undefined;
+      let r = { next: null };
+      // Up to BRAIN_PARALLEL units of one phase go to the model together (a unit is one batch of messages; the replies are applied
+      // in order, each to the unit that is next at that point), so a long import is not one model call after another.
+      const asks = model ? this.#wasm({ op: "brain_asks", model, most: BRAIN_PARALLEL }) : { asks: [] };
+      if (asks.err) console.log(`alarm: brain ask failed: ${asks.err}`);
+      if (asks.asks?.length) { // units of model work: the calls are async, the store is not held across them
+        const t0 = Date.now();
+        const replies = await Promise.all(asks.asks.map((m) => chatText(this.env, m, 3000, this.#extras("brain"), "brain"))); // a unit lists many facts: the answer's cap would cut the JSON off
+        console.log(`alarm: brain model units ${replies.length}, replies ${replies.map((x) => (x ? x.length : 0)).join("/")} chars, ${Date.now() - t0} ms`);
+        for (const reply of replies) {
+          const done = this.#wasm({ op: "brain_answer", model, reply: reply || null });
+          if (done.err) console.log(`alarm: brain answer failed: ${done.err}`);
+          if (!reply) break; // a failed unit delays the cursor; the units after it are asked again
+        }
+        r = { next: 0 };
+      } else {
+        r = this.#wasm({ op: "brain_step", ...(model ? { model } : {}) });
+        if (r.err) { console.log(`alarm: brain step failed: ${r.err}`); r = { next: null }; }
+      }
+      next = r.next;
+      console.log(`alarm: brain (next ${next}) job ${JSON.stringify(this.#wasm({ op: "brain_state" }).job)}`);
+    }
+    await this.#backfill();
+    // Inside the handler this call replaces the alarm that is running; checking `getAlarm()` first (as `#arm` does for a request)
+    // can see the running alarm and skip the new one, which ended the chain on the deployed host.
+    if (next !== null && next !== undefined) {
+      const at = Date.now() + Math.max(300, next === 0 ? 0 : next - Date.now());
+      await this.ctx.storage.setAlarm(at);
+      console.log(`alarm: next set in ${at - Date.now()} ms`);
+    }
+  }
+  async #backfill() {
+    const sql = this.ctx.storage.sql;
+    sql.exec("CREATE TABLE IF NOT EXISTS smriti_job(k TEXT PRIMARY KEY, v INTEGER NOT NULL) WITHOUT ROWID");
+    const fails = [...sql.exec("SELECT v FROM smriti_job WHERE k = 'fails'")][0]?.v ?? 0;
+    console.log(`alarm: backfill (tries so far ${fails})`);
+    const model = this.env.SMRITI_EMBED_MODEL;
+    if (!model) return;
+    try {
+      const todo = this.#wasm({ op: "missing", limit: 32 });
+      if (todo.err) throw new Error(todo.err);
+      if (!todo.items.length) { sql.exec("DELETE FROM smriti_job"); return; } // drained: no model call, no new alarm
+      // One request for the whole batch (the model's API takes a list).
+      const got = await embedMany(this.env, todo.items.map(([, text]) => text));
+      if (!got) throw new Error("embedding failed");
+      const items = todo.items.map(([id], i) => ({ id, model, vector: got.vectors[i] }));
+      const dim = Math.min(items[0].vector.length, 1024);
+      // The model or its width may have changed since the stored vectors were made: drop them all and start again.
+      const re = this.#wasm({ op: "reconcile", model, dim });
+      if (re.err) throw new Error(re.err);
+      if (re.reset) { sql.exec("DELETE FROM smriti_job"); await this.ctx.storage.setAlarm(Date.now() + 500); return; }
+      const put = this.#wasm({ op: "put", dim, items });
+      if (put.err) throw new Error(put.err);
+      sql.exec("DELETE FROM smriti_job");
+      // A short batch means the queue is empty: no further alarm. A full one may have more behind it.
+      if (todo.items.length >= 32 || put.reset) await this.ctx.storage.setAlarm(Date.now() + 500);
+    } catch (e) {
+      console.log(`alarm: backfill step failed: ${e?.message || e}`);
+      if (fails + 1 >= 8) { console.log("alarm: backfill gave up; the next write that finds a failing model starts it again"); sql.exec("DELETE FROM smriti_job"); return; }
+      sql.exec("INSERT OR REPLACE INTO smriti_job(k, v) VALUES ('fails', ?)", fails + 1);
+      await this.ctx.storage.setAlarm(Date.now() + Math.min(2000 * 2 ** fails, 300000));
+    }
+  }
+  #call(packed) {
+    const call = this.exports.call(Number(packed >> 32n), Number(packed & 0xffffffffn));
+    const ptr = Number(call >> 32n), len = Number(call & 0xffffffffn);
+    const text = dec.decode(new Uint8Array(this.exports.memory.buffer, ptr, len));
+    this.exports.mem_free(ptr, len);
+    return JSON.parse(text);
+  }
+}
+
+// ---- the OAuth library's records, in Durable Object SQLite (one object, nothing wakes it while idle) -------------------------
+export class OauthKv extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.sql = ctx.storage.sql;
+    this.sql.exec("CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT NOT NULL, meta TEXT, exp INTEGER)");
+  }
+  get(k) {
+    const row = [...this.sql.exec("SELECT v, meta, exp FROM kv WHERE k = ?", k)][0];
+    if (!row) return null;
+    if (row.exp && row.exp * 1000 <= Date.now()) { this.sql.exec("DELETE FROM kv WHERE k = ?", k); return null; }
+    return { v: row.v, meta: row.meta, exp: row.exp };
+  }
+  put(k, v, exp, meta) {
+    this.sql.exec("INSERT INTO kv(k, v, meta, exp) VALUES (?, ?, ?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v, meta = excluded.meta, exp = excluded.exp", k, v, meta, exp);
+    this.sql.exec("DELETE FROM kv WHERE k IN (SELECT k FROM kv WHERE exp IS NOT NULL AND exp * 1000 <= ? LIMIT 20)", Date.now());
+  }
+  del(k) { this.sql.exec("DELETE FROM kv WHERE k = ?", k); }
+  list(prefix, limit, cursor) {
+    const rows = [...this.sql.exec("SELECT k, meta, exp FROM kv WHERE k >= ? AND k < ? AND k > ? AND (exp IS NULL OR exp * 1000 > ?) ORDER BY k LIMIT ?",
+      prefix, prefix + "\u{10FFFF}", cursor || "", Date.now(), limit + 1)];
+    return { rows: rows.slice(0, limit), more: rows.length > limit };
+  }
+}
+/// The `KVNamespace` surface the library uses, over `OauthKv`.
+class Kv {
+  constructor(ns) { this.stub = ns.get(ns.idFromName("kv")); }
+  async get(key, opts) {
+    const r = await this.stub.get(key);
+    if (!r) return null;
+    return (typeof opts === "string" ? opts : opts?.type) === "json" ? JSON.parse(r.v) : r.v;
+  }
+  async getWithMetadata(key, opts) {
+    const r = await this.stub.get(key);
+    if (!r) return { value: null, metadata: null };
+    return { value: (typeof opts === "string" ? opts : opts?.type) === "json" ? JSON.parse(r.v) : r.v, metadata: r.meta ? JSON.parse(r.meta) : null };
+  }
+  async put(key, value, opts = {}) {
+    const exp = opts.expiration ?? (opts.expirationTtl ? Math.floor(Date.now() / 1000) + opts.expirationTtl : null);
+    await this.stub.put(key, typeof value === "string" ? value : String(value), exp, opts.metadata === undefined ? null : JSON.stringify(opts.metadata));
+  }
+  async delete(key) { await this.stub.del(key); }
+  async list(opts = {}) {
+    const limit = Math.min(Math.max(opts.limit || 1000, 1), 1000);
+    const { rows, more } = await this.stub.list(opts.prefix || "", limit, opts.cursor);
+    const keys = rows.map((r) => ({ name: r.k, ...(r.exp ? { expiration: r.exp } : {}), ...(r.meta ? { metadata: JSON.parse(r.meta) } : {}) }));
+    return more ? { keys, list_complete: false, cursor: keys[keys.length - 1].name } : { keys, list_complete: true };
+  }
+}
+
+// ---- OAuth ----------------------------------------------------------------------------------------------------------
+const servers = new Map();
+function authorizationServer(origin) {
+  let server = servers.get(origin);
+  if (!server) {
+    server = new OAuthAuthorizationServer({
+      issuer: origin,
+      resources: [`${origin}/mcp`],
+      authorizeEndpoint: "/v1/oauth/authorize",
+      tokenEndpoint: "/v1/oauth/token",
+      clientRegistrationEndpoint: "/v1/oauth/register",
+      scopesSupported: SCOPES,
+      accessTokenTTL: 3600,
+      refreshTokenTTL: 30 * DAY_S,
+      clientRegistrationTTL: 7 * DAY_S,
+      clientIdMetadataDocumentEnabled: true,
+      onError: ({ status, code }) => console.log(`oauth ${status} ${code}`),
+    });
+    servers.set(origin, server);
+  }
+  return server;
+}
+const same = async (a, b) => { // equal, without telling where they differ
+  const [x, y] = await Promise.all([a, b].map(async (s) => new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(s)))));
+  let d = 0; for (let i = 0; i < x.length; i++) d |= x[i] ^ y[i];
+  return d === 0;
+};
+
+async function consentPage(request, url, server, env) {
+  const oauth = server.getOAuthApi(env);
+  const parsed = await oauth.parseAuthRequest(request);
+  const details = await oauth.describeConsent(parsed);
+  const consent = await oauth.beginConsent(parsed);
+  const headers = consent.headers;
+  headers.set("content-type", "text/html; charset=utf-8");
+  headers.set("cache-control", "no-store");
+  headers.set("content-security-policy", CSP);
+  headers.set("x-content-type-options", "nosniff");
+  headers.set("referrer-policy", "no-referrer");
+  const asked = parsed.scope?.length ? parsed.scope : ["smriti:read"];
+  const says = { "smriti:read": "search and read your notes", "smriti:write": "add, change and forget notes", "smriti:admin": "<strong>erase your whole store</strong>" };
+  const who = details.clientDomain ? `Published by <strong>${escape(details.clientDomain)}</strong>.` : "This app registered itself: its name is not verified.";
+  return new Response(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Connect ${escape(details.clientName)} to your Smriti</title>
+<style>body{font:16px system-ui;margin:2rem auto;max-width:34rem;padding:0 1rem}button{font:inherit;padding:.5rem;margin:.25rem 0}input[type=password]{font:inherit;padding:.5rem;width:100%;box-sizing:border-box}#msg{color:#555}</style>
+<h1>Connect ${escape(details.clientName)} to your Smriti?</h1>
+<p>${who} Access will be sent to <strong>${escape(details.redirectHost)}</strong>.</p>
+${details.redirectIsLoopback ? "<p><strong>This sends access to an app on your own computer.</strong> Continue only if you just started signing in from it.</p>" : ""}
+<p>It asked to: ${asked.map((s) => says[s] || escape(s)).join("; ")}. You decide what it gets:</p>
+<p><label><input type="checkbox" id="read" checked disabled> search and read your notes</label><br>
+<label><input type="checkbox" id="write" ${asked.includes("smriti:write") ? "checked" : ""}> add, change and forget notes</label><br>
+<label><input type="checkbox" id="admin" ${asked.includes("smriti:admin") ? "checked" : ""}> erase the whole store</label></p>
+<p><label>Your setup secret (the value you gave <code>wrangler secret put SMRITI_OWNER_SECRET</code>)<input id="secret" type="password" autocomplete="off"></label></p>
+<p><button id="yes">Allow</button> <button id="no">Deny</button></p>
+<p id="msg" role="status"></p>
+<script>
+const handle = ${JSON.stringify(consent.handle)};
+const say = (t) => { document.getElementById("msg").textContent = t; };
+async function decide(decision) {
+  const r = await fetch("/v1/oauth/authorize", { method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ handle, decision, secret: document.getElementById("secret").value, query: location.search,
+      scopes: ["smriti:read", ...["write", "admin"].filter((n) => document.getElementById(n).checked).map((n) => "smriti:" + n)] }) });
+  const b = await r.json().catch(() => ({}));
+  if (b.redirect) { location.href = b.redirect; return; }
+  say(b.error || "That did not work. Start again from the app.");
+}
+document.getElementById("yes").onclick = () => decide("approve").catch(() => say("That did not work."));
+document.getElementById("no").onclick = () => decide("deny").catch(() => say("That did not work."));
+</script>`, { headers });
+}
+
+async function decide(request, url, server, env) {
+  if (request.headers.get("origin") !== url.origin || !(request.headers.get("content-type") || "").startsWith("application/json")) {
+    return json({ error: "Not from this page" }, 403);
+  }
+  const ask = await request.json().catch(() => ({}));
+  const oauth = server.getOAuthApi(env);
+  const handle = String(ask.handle || "");
+  if (ask.decision !== "approve") {
+    const denied = await oauth.denyConsent(request, handle);
+    return json({ redirect: denied.redirectTo }, 200, { "set-cookie": denied.headers.get("set-cookie") || "" });
+  }
+  // Only the person who set the secret may approve; with none set, nobody may.
+  const secret = env.SMRITI_OWNER_SECRET;
+  if (!secret || typeof ask.secret !== "string" || !(await same(ask.secret, secret))) {
+    return json({ error: secret ? "That is not the setup secret." : "No setup secret is set. Run: npx wrangler secret put SMRITI_OWNER_SECRET" }, 403);
+  }
+  const again = new URL(url);
+  const q = String(ask.query || "");
+  again.search = q.startsWith("?") ? q : `?${q}`;
+  const kept = await oauth.parseAuthRequest(new Request(again, { method: "GET" }));
+  // What the person ticked, never more than the service offers; read is always part of it.
+  const granted = SCOPES.filter((sc) => sc === "smriti:read" || (Array.isArray(ask.scopes) && ask.scopes.includes(sc)));
+  const approved = await oauth.approveConsent(request, handle, { scope: granted });
+  const { redirectTo } = await oauth.completeAuthorization({ request: approved.request, userId: OWNER, metadata: {},
+    scope: approved.request.scope, props: { owner: OWNER } });
+  return json({ redirect: redirectTo }, 200, { "set-cookie": approved.headers.get("set-cookie") || "" });
+}
+
+const resourceServers = new Map();
+/// The MCP endpoint as an OAuth resource: serves its RFC 9728 metadata, answers an unauthenticated call with the Bearer
+/// challenge, and hands a valid token's scopes to `call`.
+function resourceServer(origin, server) {
+  let rs = resourceServers.get(origin);
+  if (!rs) {
+    rs = new OAuthResourceServer({
+      resourceMetadata: { resource: `${origin}/mcp`, authorization_servers: [origin], bearer_methods_supported: ["header"], resource_name: "Smriti" },
+      requiredScopes: ["smriti:read"],
+      validateToken: (env) => (resource, token) => server.validateToken(resource, token, env),
+      handler: { fetch: (request, env, ctx) => call(request, env, ctx.auth.scope.join(" ")) },
+    });
+    resourceServers.set(origin, rs);
+  }
+  return rs;
+}
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    const server = authorizationServer(url.origin);
+    const oauthEnv = { ...env, OAUTH_KV: new Kv(env.STORE_KV) };
+    try {
+      if (url.pathname === "/v1/oauth/authorize") {
+        return request.method === "GET" ? await consentPage(request, url, server, oauthEnv) : await decide(request, url, server, oauthEnv);
+      }
+      if (url.pathname.startsWith("/.well-known/oauth-protected-resource") || url.pathname === "/mcp") {
+        // An optional static token for scripts that cannot do OAuth: read and write, never admin; none unless the person set one.
+        const bearer = (request.headers.get("authorization") || "").match(/^Bearer (\S{1,4096})$/)?.[1];
+        if (bearer && env.SMRITI_API_TOKEN && (await same(bearer, env.SMRITI_API_TOKEN))) return await call(request, env, "smriti:read smriti:write");
+        return await resourceServer(url.origin, server).fetch(request, oauthEnv, ctx);
+      }
+      if (url.pathname.startsWith("/.well-known/") || url.pathname.startsWith("/v1/oauth/")) return await server.fetch(request, oauthEnv, ctx);
+      if (url.pathname === "/__test/sql" && env.SMRITI_TEST_OPS === "1") {
+        // Proofs only (SMRITI_TEST_OPS=1, set by parity.sh): see the local host's route of the same name.
+        const bearer = (request.headers.get("authorization") || "").match(/^Bearer (\S{1,4096})$/)?.[1];
+        if (request.method !== "POST" || !bearer || !env.SMRITI_OWNER_SECRET || !(await same(bearer, env.SMRITI_OWNER_SECRET))) return new Response("{}", { status: 401 });
+        return await env.STORE.get(env.STORE.idFromName(OWNER)).testSql(await request.text());
+      }
+      if (url.pathname === "/") return new Response("Smriti: connect an MCP client to /mcp\n", { headers: { "content-type": "text/plain" } });
+    } catch (e) {
+      if (e instanceof AuthorizationError && e.redirectTo) return Response.redirect(e.redirectTo, 302);
+      if (e instanceof AuthorizationError) return html(`<h1>This request cannot be approved</h1><p>${escape(e.description || "Start again from the app.")}</p>`, 400);
+      if (e instanceof CimdFetchError) return html("<h1>This app could not be verified</h1><p>Its published description could not be fetched. Start again from the app.</p>", 400);
+      throw e;
+    }
+    return new Response("Not found", { status: 404 });
+  },
+};
+
+/// One MCP message for a caller with `scopes`, answered by the person's object.
+async function call(request, env, scopes) {
+  if (request.method !== "POST") return new Response(null, { status: 405, headers: { allow: "POST" } });
+  const body = await request.text();
+  if (body.length > 262144) return json({ error: "request too large" }, 413);
+  const t0 = performance.now();
+  const stub = env.STORE.get(env.STORE.idFromName(OWNER));
+  const { body: reply, embedMs } = await stub.rpc(scopes, body);
+  const total = performance.now() - t0;
+  const timing = { "server-timing": `store;dur=${Math.max(0, total - embedMs).toFixed(1)}, model;dur=${embedMs.toFixed(1)}` };
+  if (reply === null || reply === undefined) return new Response(null, { status: 202, headers: timing });
+  return new Response(reply, { headers: { "content-type": "application/json", "cache-control": "no-store", ...timing } });
+}

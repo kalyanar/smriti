@@ -1,0 +1,34 @@
+# Smriti on your own Cloudflare account. Deploy: see README.md.
+name = "smriti"
+main = "worker.mjs"
+compatibility_date = "2026-10-01"
+# Lets the OAuth library fetch a client's published metadata document (CIMD) safely.
+compatibility_flags = ["global_fetch_strictly_public"]
+
+# Builds the wasm the object runs (needs Rust with the wasm32-unknown-unknown target), then wrangler bundles it.
+[build]
+command = "sh build-wasm.sh"
+watch_dir = ["wasm/src", "../../crates/smriti-mcp/src", "../../crates/memory/src"]
+
+[[durable_objects.bindings]]
+name = "STORE"
+class_name = "SmritiStore"
+
+[[durable_objects.bindings]]
+name = "STORE_KV"
+class_name = "OauthKv"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SmritiStore", "OauthKv"]
+
+# Secrets (never in this file):
+#   npx wrangler secret put SMRITI_OWNER_SECRET   required: the person's setup secret, asked on the sign-in page
+#   npx wrangler secret put SMRITI_API_TOKEN      optional: a static bearer for scripts that cannot do OAuth
+#
+# Models (docs/SPEC-DEPLOY.md 4), all off until set. Embeddings make search find meaning, not only words:
+#   [vars]
+#   SMRITI_EMBED_MODEL = "@cf/baai/bge-m3"        # a Workers AI model in your account (needs the [ai] binding below) ...
+#   SMRITI_EMBED_URL = "https://api.example/v1"   # ... or any OpenAI-compatible endpoint (then also the secret SMRITI_EMBED_KEY)
+#   [ai]
+#   binding = "AI"

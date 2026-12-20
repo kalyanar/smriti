@@ -1,0 +1,58 @@
+[package]
+name = "smriti-memory"
+version = "0.2.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+description = "A person's long-term memory on its own SQLite: FTS5 plus int8 vectors, rank fusion, typed links, events, open loops, timelines and the brain (facts, takes, contradictions, pages). One copy for native hosts and a Durable Object"
+
+[features]
+# Each gate takes its modules out of the build, so a host links only what its object serves.
+default = ["notes"]
+# Store, FTS5, int8 vectors, fusion, typed links. Every other feature builds on it.
+notes = []
+# Events from connector metadata, open loops, timelines per person and topic.
+time = ["notes"]
+# The shared checks (`check`) and the fake embedder (`fake`): tests and a dev door only, never a deployed build.
+check = ["notes"]
+# The port on rusqlite, for native hosts (the retrieval runner, this crate's tests). Never in a wasm build.
+native = ["dep:rusqlite"]
+# The chat export parser: pure parsing, no IO; SHA-256 for digests and media.
+wa = ["time", "dep:sha2"]
+# Pages, claims, the alias layer, facts, takes, contradictions and the enrichment cycle (docs/BRAIN.md). Host-free; a host
+# runs `brain::enrich::step`. Builds on the chat parser's events (`wa`, which brings `time`). Extensions plug in through
+# `domain::Domain`.
+brain = ["wa"]
+
+[dependencies]
+# sqrt, lgamma and exp without std: vector normalisation.
+libm = "0.2"
+rusqlite = { version = "0.32", features = ["bundled"], optional = true }
+sha2 = { version = "0.10", default-features = false, optional = true }
+# The one-time registry for the extension hook (no unsafe, no_std).
+once_cell = { version = "1", default-features = false, features = ["race", "alloc"] }
+
+[dev-dependencies]
+libm = "0.2"
+serde_json = "1"
+sha2 = "0.10"
+
+[[example]]
+name = "check_native"
+required-features = ["native", "check"]
+
+[[test]]
+name = "native"
+required-features = ["native", "check"]
+
+[[test]]
+name = "loops"
+required-features = ["native", "time"]
+
+[[test]]
+name = "floor"
+required-features = ["native"]
+
+[[test]]
+name = "own"
+required-features = ["native", "brain"]

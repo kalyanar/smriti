@@ -1,0 +1,30 @@
+# Deploy config used by deploy.sh: a standalone Worker named "smriti" with Workers AI embeddings.
+# Same objects as wrangler.toml, nothing shared with any other Worker.
+name = "smriti"
+main = "worker.mjs"
+compatibility_date = "2026-10-01"
+compatibility_flags = ["global_fetch_strictly_public"]
+
+[build]
+command = "sh build-wasm.sh"
+watch_dir = ["wasm/src", "../../crates/smriti-mcp/src", "../../crates/memory/src"]
+
+[[durable_objects.bindings]]
+name = "STORE"
+class_name = "SmritiStore"
+
+[[durable_objects.bindings]]
+name = "STORE_KV"
+class_name = "OauthKv"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SmritiStore", "OauthKv"]
+
+[ai]
+binding = "AI"
+
+[vars]
+SMRITI_EMBED_MODEL = "@cf/qwen/qwen3-embedding-0.6b"
+SMRITI_EMBED_FLOOR = "0.3"
+SMRITI_CHAT_MODEL = "@cf/google/gemma-4-26b-a4b-it"

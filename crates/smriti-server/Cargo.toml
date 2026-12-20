@@ -1,0 +1,20 @@
+[package]
+name = "smriti-server"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+description = "smriti serve: Smriti as one local program (SQLite file, MCP over Streamable HTTP and stdio; docs/SPEC-DEPLOY.md)"
+
+[[bin]]
+name = "smriti"
+path = "src/main.rs"
+
+[dependencies]
+smriti-mcp = { path = "../smriti-mcp" }
+smriti-memory = { path = "../memory", default-features = false, features = ["notes", "native"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde_json = "1"
+sha2 = "0.10"
+getrandom = "0.3"
+ureq = { version = "3", features = ["json"] }

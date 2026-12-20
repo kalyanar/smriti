@@ -1,0 +1,1014 @@
+//! The schema and every read and write, over [`Db`]. Statements are plain SQLite and FTS5, the subset a
+//! Durable Object's SQL runs (checked on local workerd: `scripts/test-cloud-host.py`, scenario `memory`).
+//!
+//! An item is one note: a key the host chooses (a request id, so a retried write is the same note), a
+//! section (who may read it is the host's decision; a search names the sections it may return), a kind, a
+//! body and a time. Supersession and forgetting are states, never deletes of the row:
+//! - **superseded**: out of both indexes, body kept as history, `superseded_by` names the note that replaced it;
+//! - **forgotten**: out of both indexes, body emptied and its vector bytes zeroed (the derived copies go
+//!   too), key kept as a tombstone so a retried write of a forgotten note is refused, not revived.
+use crate::query::{self, Mode, Stop};
+use crate::vector;
+use crate::{Db, Embedder, Kind, MemoryError, Result, SEGMENT, Sql};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
+/// The Devanagari-safe tokenizer: `unicode61`'s default categories cut words at vowel signs (`ब` alone
+/// would match `बेटी`); adding `M*` keeps them whole, identically on both hosts.
+pub const TOKENIZE: &str = "porter unicode61 categories 'L* N* Co M*'";
+
+pub const SCHEMA: [&str; 8] = [
+    "CREATE TABLE IF NOT EXISTS smriti_mem_item(id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, subject TEXT NOT NULL DEFAULT '', section INTEGER NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, keys TEXT NOT NULL DEFAULT '', valid_from_ms INTEGER NOT NULL, valid_to_ms INTEGER, superseded_by TEXT, state INTEGER NOT NULL DEFAULT 0, vec INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS smriti_mem_section(code INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)",
+    "CREATE VIRTUAL TABLE IF NOT EXISTS smriti_mem_fts USING fts5(body, keys, content='smriti_mem_item', content_rowid='id', tokenize=\"porter unicode61 categories 'L* N* Co M*'\")",
+    "CREATE TABLE IF NOT EXISTS smriti_mem_vec(seg INTEGER PRIMARY KEY, dim INTEGER NOT NULL, tags BLOB NOT NULL, vecs BLOB NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS smriti_mem_meta(k TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID",
+    // Typed edges between notes by key (the links: from slug, to slug, link type), walked both ways.
+    // Typed edges (crate::links). Ends are `person:<relations node id>` or `note:<key>`.
+    "CREATE TABLE IF NOT EXISTS smriti_mem_link(id INTEGER PRIMARY KEY, src TEXT NOT NULL, type TEXT NOT NULL, dst TEXT NOT NULL, status TEXT NOT NULL, source TEXT NOT NULL, valid_from_ms INTEGER NOT NULL, valid_until_ms INTEGER, superseded_by INTEGER)",
+    "CREATE INDEX IF NOT EXISTS smriti_mem_link_src ON smriti_mem_link(src, type, dst)",
+    "CREATE INDEX IF NOT EXISTS smriti_mem_link_dst ON smriti_mem_link(dst, type, src)",
+];
+const LIVE: i64 = 0;
+const SUPERSEDED: i64 = 1;
+const FORGOTTEN: i64 = 2;
+
+/// Retrieval settings. [`Config::default`] is the recommendation in docs/CLOUD-MEMORY-OPTIONS.md: vectors on,
+/// 1024d Qwen3-Embedding-0.6B int8, OR with phrase pairs, stop words, RRF with c 10 and vectors weighted 2.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Config {
+    /// Vector dimension stored. 1024 by default; 512 is the fallback if storage matters.
+    pub dim: usize,
+    /// int8 scale (see [`vector::quantize`]); fixed per model and dimension, since notes arrive one at a time.
+    pub scale: f32,
+    /// Use the vector leg when a query vector is given.
+    pub vectors: bool,
+    pub mode: Mode,
+    pub stop: Stop,
+    pub max_terms: usize,
+    /// Candidates taken from each leg before fusion.
+    pub depth: usize,
+    pub rrf_c: f64,
+    pub w_keyword: f64,
+    pub w_vector: f64,
+    pub max_body: usize,
+    /// A vector hit joins the fusion only if its cosine to the query is at least this. `None` (the default) keeps
+    /// every candidate, as before. Per embedding model: unrelated texts sit near 0.1 to 0.3 for most of them.
+    pub min_cosine: Option<f32>,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            dim: 1024,
+            // The 99.9th percentile of |x| of Qwen3-Embedding-0.6B at 1024d on LongMemEval user turns.
+            scale: 1093.69,
+            vectors: true,
+            mode: Mode::OrBigram,
+            stop: Stop::Large,
+            max_terms: 64,
+            depth: 50,
+            rrf_c: 10.0,
+            w_keyword: 1.0,
+            w_vector: 2.0,
+            max_body: 65_536,
+            min_cosine: None,
+        }
+    }
+}
+
+/// One note to write.
+#[derive(Clone, Copy, Debug)]
+pub struct Note<'a> {
+    pub key: &'a str,
+    /// The relations node id whose brain this note is in (a brain is subject and section); empty for
+    /// the tenant's own.
+    pub subject: &'a str,
+    pub section: &'a str,
+    pub kind: &'a str,
+    pub body: &'a str,
+    pub at_ms: i64,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Written {
+    pub id: i64,
+    /// False when the key already held this same note: nothing was added.
+    pub new: bool,
+}
+
+/// A note as stored.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Item {
+    pub id: i64,
+    pub key: String,
+    /// The relations node id whose brain holds the note; empty for the tenant's own.
+    pub subject: String,
+    pub section: String,
+    pub kind: String,
+    pub body: String,
+    /// Extra index text (aliases, extracted facts): searched, never shown as the note.
+    pub keys: String,
+    pub valid_from_ms: i64,
+    pub valid_to_ms: Option<i64>,
+    pub state: State,
+    pub superseded_by: Option<String>,
+    pub has_vector: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Live,
+    Superseded,
+    Forgotten,
+}
+
+/// What the vector leg did on a search. A failure is said, never shown as "no memories" (SPEC BL-8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VectorLeg {
+    Used,
+    /// Off in [`Config`], or no query vector and no embedder.
+    Off,
+    /// No stored vectors yet.
+    Empty,
+    /// The embedder failed, or the stored vectors are another model's: keyword results only.
+    Failed,
+}
+impl VectorLeg {
+    pub fn name(self) -> &'static str {
+        match self {
+            VectorLeg::Used => "used",
+            VectorLeg::Off => "off",
+            VectorLeg::Empty => "empty",
+            VectorLeg::Failed => "failed",
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hit {
+    pub id: i64,
+    pub key: String,
+    pub section: String,
+    pub kind: String,
+    pub body: String,
+    pub valid_from_ms: i64,
+    /// The fused score.
+    pub score: f64,
+    /// 1-based rank in each leg's candidates, where it was one.
+    pub keyword_rank: Option<u32>,
+    pub vector_rank: Option<u32>,
+    /// BM25 rounded to 9 decimals (lower is better, as SQLite reports it).
+    pub bm25: Option<f64>,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Found {
+    pub hits: Vec<Hit>,
+    pub vector: VectorLeg,
+    /// The MATCH expression the keyword leg ran (empty: the leg was skipped).
+    pub expression: String,
+}
+
+fn err(text: &str) -> MemoryError {
+    MemoryError(text.into())
+}
+fn plain(s: &str, max: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.' | b':'))
+        && !s.contains("..")
+}
+fn tx<T>(db: &mut dyn Db, mut work: impl FnMut(&mut dyn Db) -> Result<T>) -> Result<T> {
+    let mut out = None;
+    db.transaction(&mut |db| {
+        out = Some(work(db)?);
+        Ok(())
+    })?;
+    out.ok_or_else(|| err("The transaction did not run"))
+}
+
+/// Creates the tables. Safe to call on every open.
+pub fn create(db: &mut dyn Db) -> Result<()> {
+    // Only the tables of the features built: a store opened later by a build with more features gains its
+    // tables then (every statement is CREATE ... IF NOT EXISTS).
+    #[allow(unused_mut)]
+    let mut all: Vec<&[&str]> = alloc::vec![&SCHEMA[..]];
+    #[cfg(feature = "time")]
+    all.extend([
+        &crate::events::SCHEMA[..],
+        &crate::loops::SCHEMA[..],
+        &crate::timeline::SCHEMA[..],
+    ]);
+    for statement in all.into_iter().flatten() {
+        db.exec(statement, &[])?;
+    }
+    Ok(())
+}
+
+fn meta(db: &mut dyn Db, k: &str) -> Result<Option<String>> {
+    let rows = db.query("SELECT v FROM smriti_mem_meta WHERE k = ?", &[k.into()])?;
+    Ok(rows
+        .first()
+        .and_then(|r| r.first())
+        .and_then(Sql::text)
+        .map(str::to_string))
+}
+fn vector_tag(model: &str, cfg: &Config) -> String {
+    format!("{model}|{}|{}", cfg.dim, cfg.scale)
+}
+/// Which model's vectors are stored, as `model|dim|scale`, or none yet.
+pub fn vector_model(db: &mut dyn Db) -> Result<Option<String>> {
+    meta(db, "vectors")
+}
+
+fn section_code(db: &mut dyn Db, name: &str, create: bool) -> Result<Option<i64>> {
+    let find = |db: &mut dyn Db| -> Result<Option<i64>> {
+        let rows = db.query(
+            "SELECT code FROM smriti_mem_section WHERE name = ?",
+            &[name.into()],
+        )?;
+        Ok(rows.first().and_then(|r| r.first()).and_then(Sql::int))
+    };
+    if let Some(code) = find(db)? {
+        return Ok(Some(code));
+    }
+    if !create {
+        return Ok(None);
+    }
+    let count = db.query("SELECT COUNT(*) FROM smriti_mem_section", &[])?;
+    if count
+        .first()
+        .and_then(|r| r.first())
+        .and_then(Sql::int)
+        .unwrap_or(0)
+        >= 255
+    {
+        return Err(err("Too many memory sections"));
+    }
+    db.exec(
+        "INSERT INTO smriti_mem_section(name) VALUES(?)",
+        &[name.into()],
+    )?;
+    find(db)
+}
+
+fn item_of(row: &[Sql]) -> Result<Item> {
+    let text = |at: usize| {
+        row.get(at)
+            .and_then(Sql::text)
+            .map(str::to_string)
+            .ok_or_else(|| err("Unreadable memory row"))
+    };
+    let int = |at: usize| {
+        row.get(at)
+            .and_then(Sql::int)
+            .ok_or_else(|| err("Unreadable memory row"))
+    };
+    Ok(Item {
+        id: int(0)?,
+        key: text(1)?,
+        subject: text(2)?,
+        section: text(3)?,
+        kind: text(4)?,
+        body: text(5)?,
+        keys: text(6)?,
+        valid_from_ms: int(7)?,
+        valid_to_ms: row.get(8).and_then(Sql::int),
+        state: match int(9)? {
+            LIVE => State::Live,
+            SUPERSEDED => State::Superseded,
+            _ => State::Forgotten,
+        },
+        superseded_by: row.get(10).and_then(Sql::text).map(str::to_string),
+        has_vector: int(11)? != 0,
+    })
+}
+const ITEM: &str = "SELECT i.id, i.key, i.subject, s.name, i.kind, i.body, i.keys, i.valid_from_ms, i.valid_to_ms, i.state, i.superseded_by, i.vec FROM smriti_mem_item i JOIN smriti_mem_section s ON s.code = i.section";
+
+/// A note by key, in whatever state.
+pub fn get(db: &mut dyn Db, key: &str) -> Result<Option<Item>> {
+    let rows = db.query(&format!("{ITEM} WHERE i.key = ?"), &[key.into()])?;
+    rows.first().map(|r| item_of(r)).transpose()
+}
+
+fn check_note(cfg: &Config, note: &Note) -> Result<()> {
+    if !plain(note.key, 200)
+        || !plain(note.section, 64)
+        || !plain(note.kind, 32)
+        || !(note.subject.is_empty() || crate::links::valid_node(note.subject))
+    {
+        return Err(err("Invalid memory key, section or kind"));
+    }
+    if note.body.trim().is_empty() || note.body.len() > cfg.max_body {
+        return Err(err("A note must be non-empty and within the size limit"));
+    }
+    Ok(())
+}
+
+fn insert(
+    db: &mut dyn Db,
+    cfg: &Config,
+    note: &Note,
+    vector: Option<(&str, &[f32])>,
+) -> Result<Written> {
+    if let Some(item) = get(db, note.key)? {
+        if item.state == State::Forgotten {
+            return Err(err("This note was forgotten; a new note needs a new key"));
+        }
+        if item.body != note.body
+            || item.section != note.section
+            || item.kind != note.kind
+            || item.subject != note.subject
+        {
+            return Err(err("This key already holds a different note"));
+        }
+        if let (Some((model, v)), false, State::Live) = (vector, item.has_vector, item.state) {
+            let code =
+                section_code(db, note.section, false)?.ok_or_else(|| err("Section vanished"))?;
+            set_vector(db, cfg, item.id, code, model, v)?;
+        }
+        return Ok(Written {
+            id: item.id,
+            new: false,
+        });
+    }
+    let code = section_code(db, note.section, true)?.ok_or_else(|| err("Section unavailable"))?;
+    db.exec(
+        "INSERT INTO smriti_mem_item(key, subject, section, kind, body, valid_from_ms) VALUES(?, ?, ?, ?, ?, ?)",
+        &[
+            note.key.into(),
+            note.subject.into(),
+            code.into(),
+            note.kind.into(),
+            note.body.into(),
+            note.at_ms.into(),
+        ],
+    )?;
+    let id = get(db, note.key)?
+        .ok_or_else(|| err("Written note not found"))?
+        .id;
+    db.exec(
+        "INSERT INTO smriti_mem_fts(rowid, body, keys) VALUES(?, ?, '')",
+        &[id.into(), note.body.into()],
+    )?;
+    if let Some((model, v)) = vector {
+        set_vector(db, cfg, id, code, model, v)?;
+    }
+    Ok(Written { id, new: true })
+}
+
+/// Writes one note, with its vector when the host has one (`model` is the embedder's name). A key already
+/// holding the same note is the same write (`new` false); a key holding another note, or a forgotten one,
+/// is refused.
+pub fn write(
+    db: &mut dyn Db,
+    cfg: &Config,
+    note: Note,
+    vector: Option<(&str, &[f32])>,
+) -> Result<Written> {
+    check_note(cfg, &note)?;
+    tx(db, |db| insert(db, cfg, &note, vector))
+}
+
+/// [`write`], embedding with `embedder` first when vectors are on. An embedder failure still writes the
+/// note, keyword-indexed only; [`missing_vectors`] finds it later.
+pub fn write_embedded(
+    db: &mut dyn Db,
+    cfg: &Config,
+    note: Note,
+    embedder: Option<&mut dyn Embedder>,
+) -> Result<Written> {
+    check_note(cfg, &note)?;
+    let embedded = match embedder {
+        Some(e) if cfg.vectors => e
+            .embed(note.body, Kind::Document)
+            .ok()
+            .map(|v| (String::from(e.model()), v)),
+        _ => None,
+    };
+    write(
+        db,
+        cfg,
+        note,
+        embedded.as_ref().map(|(m, v)| (m.as_str(), v.as_slice())),
+    )
+}
+
+/// Replaces the live note at `old_key` with `note`, in one transaction. The old one leaves both indexes and
+/// keeps its body as history, with `superseded_by` naming the new one and `valid_to_ms` set. Same section only.
+/// Its links move to the new note ([`crate::links::move_note`]).
+pub fn supersede(
+    db: &mut dyn Db,
+    cfg: &Config,
+    old_key: &str,
+    note: Note,
+    vector: Option<(&str, &[f32])>,
+    at_ms: i64,
+) -> Result<Written> {
+    check_note(cfg, &note)?;
+    tx(db, |db| {
+        let old = get(db, old_key)?.ok_or_else(|| err("No note to supersede"))?;
+        if old.state != State::Live || old.section != note.section || old.key == note.key {
+            return Err(err(
+                "Only a live note in the same section can be superseded by another key",
+            ));
+        }
+        let written = insert(db, cfg, &note, vector)?;
+        unindex(db, &old)?;
+        db.exec(
+            "UPDATE smriti_mem_item SET state = ?, valid_to_ms = ?, superseded_by = ? WHERE id = ?",
+            &[
+                SUPERSEDED.into(),
+                at_ms.into(),
+                note.key.into(),
+                old.id.into(),
+            ],
+        )?;
+        crate::links::move_note(db, old_key, note.key, at_ms)?;
+        Ok(written)
+    })
+}
+
+/// Takes a live note out of the keyword index and zeroes its vector slot.
+fn unindex(db: &mut dyn Db, item: &Item) -> Result<()> {
+    db.exec(
+        "INSERT INTO smriti_mem_fts(smriti_mem_fts, rowid, body, keys) VALUES('delete', ?, ?, ?)",
+        &[
+            item.id.into(),
+            item.body.as_str().into(),
+            item.keys.as_str().into(),
+        ],
+    )?;
+    if item.has_vector {
+        clear_vector(db, item.id)?;
+    }
+    Ok(())
+}
+
+/// Forgets a note: out of both indexes, body emptied, vector bytes zeroed, key kept as a tombstone.
+/// True when something was forgotten now; false when there was nothing (no such key, or already forgotten).
+pub fn forget(db: &mut dyn Db, key: &str, at_ms: i64) -> Result<bool> {
+    tx(db, |db| {
+        let Some(item) = get(db, key)? else {
+            return Ok(false);
+        };
+        match item.state {
+            State::Forgotten => return Ok(false),
+            State::Live => unindex(db, &item)?,
+            State::Superseded => {}
+        }
+        db.exec(
+            "DELETE FROM smriti_mem_link WHERE src = ?1 OR dst = ?1",
+            &[format!("note:{key}").as_str().into()],
+        )?;
+        // A build without `time` has no timeline table. A store written by a build with it keeps entries
+        // for a note this build forgets: open such a store with `time` on (the design notes section 10).
+        #[cfg(feature = "time")]
+        db.exec(
+            "DELETE FROM smriti_mem_timeline WHERE source = ?",
+            &[format!("note:{key}").as_str().into()],
+        )?;
+        db.exec(
+            "UPDATE smriti_mem_item SET body = '', keys = '', state = ?, valid_to_ms = ?, vec = 0 WHERE id = ?",
+            &[FORGOTTEN.into(), at_ms.into(), item.id.into()],
+        )?;
+        Ok(true)
+    })
+}
+
+/// Removes a note outright, in any state: out of the keyword index if live, its vector slot zeroed whatever
+/// its flag says, its links and timeline entries, and the row itself (no tombstone). Deleting one person
+/// (an erase of one person's rows); `forget` keeps the key, this does not. Returns the row id removed.
+pub fn purge(db: &mut dyn Db, key: &str) -> Result<Option<i64>> {
+    let Some(item) = get(db, key)? else {
+        return Ok(None);
+    };
+    if item.state == State::Live {
+        db.exec(
+            "INSERT INTO smriti_mem_fts(smriti_mem_fts, rowid, body, keys) VALUES('delete', ?, ?, ?)",
+            &[
+                item.id.into(),
+                item.body.as_str().into(),
+                item.keys.as_str().into(),
+            ],
+        )?;
+    }
+    clear_vector(db, item.id)?;
+    let end = format!("note:{key}");
+    db.exec(
+        "DELETE FROM smriti_mem_link WHERE src = ?1 OR dst = ?1",
+        &[end.as_str().into()],
+    )?;
+    if !db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'smriti_mem_timeline'", &[])?.is_empty() {
+        db.exec(
+            "DELETE FROM smriti_mem_timeline WHERE source = ?",
+            &[end.as_str().into()],
+        )?;
+    }
+    db.exec("DELETE FROM smriti_mem_item WHERE id = ?", &[item.id.into()])?;
+    Ok(Some(item.id))
+}
+
+// ---- vectors ---------------------------------------------------------------------------------------
+
+/// A segment row: its dimension, one tag byte per slot, and the packed vectors.
+type Segment = (usize, Vec<u8>, Vec<u8>);
+fn segment(db: &mut dyn Db, seg: i64) -> Result<Option<Segment>> {
+    // The packed vectors come through `Db::blob` (raw bytes on every host); dimension and tags beside them.
+    let rows = db.query(
+        "SELECT dim, tags FROM smriti_mem_vec WHERE seg = ?",
+        &[seg.into()],
+    )?;
+    let Some(r) = rows.first() else {
+        return Ok(None);
+    };
+    let dim = r
+        .first()
+        .and_then(Sql::int)
+        .filter(|d| *d > 0)
+        .ok_or_else(|| err("Unreadable vector segment"))?;
+    let tags = r
+        .get(1)
+        .and_then(Sql::blob)
+        .filter(|t| t.len() == SEGMENT as usize);
+    let tags = tags
+        .ok_or_else(|| err("Unreadable vector segment"))?
+        .to_vec();
+    let vecs = db
+        .blob("SELECT vecs FROM smriti_mem_vec WHERE seg = ?", &[seg.into()])?
+        .unwrap_or_default();
+    Ok(Some((dim as usize, tags, vecs)))
+}
+fn put_segment(db: &mut dyn Db, seg: i64, dim: usize, tags: Vec<u8>, vecs: Vec<u8>) -> Result<()> {
+    db.exec(
+        "INSERT OR REPLACE INTO smriti_mem_vec(seg, dim, tags, vecs) VALUES(?, ?, ?, ?)",
+        &[seg.into(), (dim as i64).into(), tags.into(), vecs.into()],
+    )?;
+    Ok(())
+}
+
+fn set_vector(
+    db: &mut dyn Db,
+    cfg: &Config,
+    id: i64,
+    code: i64,
+    model: &str,
+    v: &[f32],
+) -> Result<()> {
+    if v.len() < cfg.dim || cfg.dim == 0 || model.is_empty() || model.contains('|') {
+        return Err(err(
+            "Vector shorter than the configured dimension, or no model named",
+        ));
+    }
+    let tag = vector_tag(model, cfg);
+    match meta(db, "vectors")? {
+        Some(stored) if stored != tag => {
+            return Err(err("Stored vectors are another model's; re-embed first"));
+        }
+        Some(_) => {}
+        None => {
+            db.exec(
+                "INSERT INTO smriti_mem_meta(k, v) VALUES('vectors', ?)",
+                &[tag.as_str().into()],
+            )?;
+        }
+    }
+    let mut q = vec![0i8; cfg.dim];
+    vector::quantize(v, cfg.dim, cfg.scale, &mut q);
+    let (seg, slot) = (id / SEGMENT, (id % SEGMENT) as usize);
+    let (dim, mut tags, mut vecs) =
+        segment(db, seg)?.unwrap_or_else(|| (cfg.dim, vec![0u8; SEGMENT as usize], Vec::new()));
+    if dim != cfg.dim {
+        return Err(err("A vector segment has another dimension"));
+    }
+    if vecs.len() < (slot + 1) * dim {
+        vecs.resize((slot + 1) * dim, 0);
+    }
+    vecs[slot * dim..(slot + 1) * dim].copy_from_slice(&vector::to_bytes(&q));
+    tags[slot] = code as u8;
+    put_segment(db, seg, dim, tags, vecs)?;
+    db.exec(
+        "UPDATE smriti_mem_item SET vec = 1 WHERE id = ?",
+        &[id.into()],
+    )?;
+    Ok(())
+}
+
+/// Empties a slot: its tag to 0 and its bytes zeroed, so the derived copy is gone, not only unlisted.
+fn clear_vector(db: &mut dyn Db, id: i64) -> Result<()> {
+    let (seg, slot) = (id / SEGMENT, (id % SEGMENT) as usize);
+    if let Some((dim, mut tags, mut vecs)) = segment(db, seg)? {
+        tags[slot] = 0;
+        if (slot + 1) * dim <= vecs.len() {
+            vecs[slot * dim..(slot + 1) * dim].fill(0);
+        }
+        put_segment(db, seg, dim, tags, vecs)?;
+    }
+    db.exec(
+        "UPDATE smriti_mem_item SET vec = 0 WHERE id = ?",
+        &[id.into()],
+    )?;
+    Ok(())
+}
+
+/// Stores a vector for a live note written without one (an embedder that was down, or a host that embeds
+/// after the write, as the Durable Object will).
+pub fn put_vector(db: &mut dyn Db, cfg: &Config, id: i64, model: &str, v: &[f32]) -> Result<()> {
+    tx(db, |db| {
+        let rows = db.query(
+            "SELECT section, state FROM smriti_mem_item WHERE id = ?",
+            &[id.into()],
+        )?;
+        let row = rows.first().ok_or_else(|| err("No such note"))?;
+        if row.get(1).and_then(Sql::int) != Some(LIVE) {
+            return Err(err("Only a live note takes a vector"));
+        }
+        let code = row
+            .first()
+            .and_then(Sql::int)
+            .ok_or_else(|| err("Unreadable note"))?;
+        set_vector(db, cfg, id, code, model, v)
+    })
+}
+
+/// Live notes with no vector, oldest first: what a host embeds later.
+pub fn missing_vectors(db: &mut dyn Db, limit: usize) -> Result<Vec<(i64, String)>> {
+    let rows = db.query(
+        "SELECT id, body FROM smriti_mem_item WHERE state = 0 AND vec = 0 ORDER BY id LIMIT ?",
+        &[(limit as i64).into()],
+    )?;
+    rows.iter()
+        .map(|r| {
+            Ok((
+                r.first()
+                    .and_then(Sql::int)
+                    .ok_or_else(|| err("Unreadable note"))?,
+                r.get(1).and_then(Sql::text).unwrap_or_default().to_string(),
+            ))
+        })
+        .collect()
+}
+
+// ---- search ----------------------------------------------------------------------------------------
+
+fn keyword(
+    db: &mut dyn Db,
+    expression: &str,
+    codes: &str,
+    depth: usize,
+) -> Result<Vec<(i64, f64)>> {
+    if expression.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = db.query(
+        &format!(
+            "SELECT smriti_mem_fts.rowid, round(bm25(smriti_mem_fts), 9) AS s FROM smriti_mem_fts JOIN smriti_mem_item i ON i.id = smriti_mem_fts.rowid WHERE smriti_mem_fts MATCH ? AND i.state = 0 AND i.section IN ({codes}) ORDER BY s, smriti_mem_fts.rowid LIMIT ?"
+        ),
+        &[expression.into(), (depth as i64).into()],
+    )?;
+    rows.iter()
+        .map(|r| {
+            Ok((
+                r.first()
+                    .and_then(Sql::int)
+                    .ok_or_else(|| err("Unreadable keyword hit"))?,
+                r.get(1)
+                    .and_then(Sql::real)
+                    .ok_or_else(|| err("Unreadable keyword score"))?,
+            ))
+        })
+        .collect()
+}
+
+fn vectors(
+    db: &mut dyn Db,
+    cfg: &Config,
+    model: &str,
+    q: &[f32],
+    allowed: &[bool; 256],
+) -> Result<(VectorLeg, Vec<i64>)> {
+    match meta(db, "vectors")? {
+        None => return Ok((VectorLeg::Empty, Vec::new())),
+        Some(stored) if stored != vector_tag(model, cfg) => {
+            return Ok((VectorLeg::Failed, Vec::new()));
+        }
+        Some(_) => {}
+    }
+    if q.len() < cfg.dim {
+        return Ok((VectorLeg::Failed, Vec::new()));
+    }
+    let mut qi = vec![0i8; cfg.dim];
+    vector::quantize(q, cfg.dim, cfg.scale, &mut qi);
+    let segs = db.query("SELECT seg FROM smriti_mem_vec ORDER BY seg", &[])?;
+    let mut best: Vec<(i64, i32)> = Vec::new();
+    // The int8 dot of two unit vectors scaled by `scale` is cosine times scale squared.
+    let floor = cfg.min_cosine.map(|c| (c * cfg.scale * cfg.scale) as i32);
+    // One segment in memory at a time, and the running best kept small.
+    for s in segs.iter().filter_map(|r| r.first().and_then(Sql::int)) {
+        if let Some((dim, tags, vecs)) = segment(db, s)? {
+            if dim != cfg.dim {
+                return Ok((VectorLeg::Failed, Vec::new()));
+            }
+            let before = best.len();
+            vector::scan_segment(&qi, s * SEGMENT, &tags, &vecs, dim, allowed, &mut best);
+            if let Some(f) = floor {
+                let mut at = before;
+                while at < best.len() {
+                    if best[at].1 < f { best.swap_remove(at); } else { at += 1; }
+                }
+            }
+            if best.len() > cfg.depth * 4 {
+                best = vector::top(best, cfg.depth);
+            }
+        }
+    }
+    Ok((
+        VectorLeg::Used,
+        vector::top(best, cfg.depth)
+            .into_iter()
+            .map(|x| x.0)
+            .collect(),
+    ))
+}
+
+/// The best `k` live notes in `sections` for `text`, fusing the keyword leg with the vector leg when a query
+/// vector is given (`model` names the embedder that made it). Nothing outside `sections` is ever returned.
+pub fn search(
+    db: &mut dyn Db,
+    cfg: &Config,
+    text: &str,
+    query_vector: Option<(&str, &[f32])>,
+    sections: &[&str],
+    k: usize,
+) -> Result<Found> {
+    search_inner(db, cfg, text, query_vector, None, sections, k)
+}
+
+/// [`search`], embedding the question with `embedder` when vectors are on. An embedder failure gives the
+/// keyword results with [`VectorLeg::Failed`].
+pub fn search_embedded(
+    db: &mut dyn Db,
+    cfg: &Config,
+    text: &str,
+    embedder: Option<&mut dyn Embedder>,
+    sections: &[&str],
+    k: usize,
+) -> Result<Found> {
+    let (vector, failed) = match embedder {
+        Some(e) if cfg.vectors => match e.embed(text, Kind::Query) {
+            Ok(v) => (Some((String::from(e.model()), v)), false),
+            Err(_) => (None, true),
+        },
+        _ => (None, false),
+    };
+    let leg = failed.then_some(VectorLeg::Failed);
+    search_inner(
+        db,
+        cfg,
+        text,
+        vector.as_ref().map(|(m, v)| (m.as_str(), v.as_slice())),
+        leg,
+        sections,
+        k,
+    )
+}
+
+fn search_inner(
+    db: &mut dyn Db,
+    cfg: &Config,
+    text: &str,
+    query_vector: Option<(&str, &[f32])>,
+    forced: Option<VectorLeg>,
+    sections: &[&str],
+    k: usize,
+) -> Result<Found> {
+    let mut allowed = [false; 256];
+    let mut codes = String::new();
+    for name in sections {
+        if let Some(code) = section_code(db, name, false)?
+            && (1..=255).contains(&code)
+            && !allowed[code as usize]
+        {
+            allowed[code as usize] = true;
+            if !codes.is_empty() {
+                codes.push(',');
+            }
+            codes.push_str(&code.to_string());
+        }
+    }
+    let expression = query::build(text, cfg.mode, cfg.stop, cfg.max_terms);
+    if codes.is_empty() || k == 0 {
+        return Ok(Found {
+            hits: Vec::new(),
+            vector: forced.unwrap_or(VectorLeg::Off),
+            expression,
+        });
+    }
+    let mut kw = keyword(db, &expression, &codes, cfg.depth)?;
+    if cfg.mode == Mode::AndThenOr {
+        let or = query::build(text, Mode::Or, cfg.stop, cfg.max_terms);
+        for hit in keyword(db, &or, &codes, cfg.depth)? {
+            if !kw.iter().any(|x| x.0 == hit.0) {
+                kw.push(hit);
+            }
+        }
+        kw.truncate(cfg.depth);
+    }
+    let (leg, vec_ids) = match (forced, query_vector) {
+        (Some(leg), _) => (leg, Vec::new()),
+        (None, Some((model, q))) if cfg.vectors => vectors(db, cfg, model, q, &allowed)?,
+        _ => (VectorLeg::Off, Vec::new()),
+    };
+    let kw_ids: Vec<i64> = kw.iter().map(|x| x.0).collect();
+    let fused = crate::fuse::rrf(&kw_ids, &vec_ids, cfg.w_keyword, cfg.w_vector, cfg.rrf_c);
+    let top: Vec<(i64, f64)> = fused.into_iter().take(k).collect();
+    if top.is_empty() {
+        return Ok(Found {
+            hits: Vec::new(),
+            vector: leg,
+            expression,
+        });
+    }
+    let ids: Vec<String> = top.iter().map(|x| x.0.to_string()).collect();
+    let rows = db.query(
+        &format!("{ITEM} WHERE i.id IN ({}) AND i.state = 0", ids.join(",")),
+        &[],
+    )?;
+    let mut items: Vec<Item> = rows.iter().map(|r| item_of(r)).collect::<Result<_>>()?;
+    let mut hits = Vec::with_capacity(top.len());
+    for (id, score) in top {
+        let Some(at) = items.iter().position(|x| x.id == id) else {
+            continue;
+        };
+        let item = items.swap_remove(at);
+        // The section is checked again on the row itself, not only in the index filters.
+        if !sections.contains(&item.section.as_str()) {
+            continue;
+        }
+        let keyword_rank = kw.iter().position(|x| x.0 == id);
+        hits.push(Hit {
+            id,
+            key: item.key,
+            section: item.section,
+            kind: item.kind,
+            body: item.body,
+            valid_from_ms: item.valid_from_ms,
+            score,
+            keyword_rank: keyword_rank.map(|r| r as u32 + 1),
+            vector_rank: vec_ids.iter().position(|x| *x == id).map(|r| r as u32 + 1),
+            bm25: keyword_rank.map(|r| kw[r].1),
+        });
+    }
+    Ok(Found {
+        hits,
+        vector: leg,
+        expression,
+    })
+}
+
+/// Counts for a status line: live notes, notes with vectors, segments.
+pub fn counts(db: &mut dyn Db) -> Result<(i64, i64, i64)> {
+    let one = |db: &mut dyn Db, q: &str| -> Result<i64> {
+        Ok(db
+            .query(q, &[])?
+            .first()
+            .and_then(|r| r.first())
+            .and_then(Sql::int)
+            .unwrap_or(0))
+    };
+    Ok((
+        one(db, "SELECT COUNT(*) FROM smriti_mem_item WHERE state = 0")?,
+        one(
+            db,
+            "SELECT COUNT(*) FROM smriti_mem_item WHERE state = 0 AND vec = 1",
+        )?,
+        one(db, "SELECT COUNT(*) FROM smriti_mem_vec")?,
+    ))
+}
+
+// ---- index keys, links, batches ---------------------------------------------------------------------
+
+/// Adds index text to a live note: aliases, or facts extracted from it. The note's body (the raw session or
+/// turn) is never changed; the keys are searched with it and kept as `keys`, never shown as the note.
+/// Add-only: new keys are appended.
+pub fn add_keys(db: &mut dyn Db, cfg: &Config, key: &str, extra: &str) -> Result<()> {
+    if extra.trim().is_empty() || extra.len() > cfg.max_body {
+        return Err(err(
+            "Index keys must be non-empty and within the size limit",
+        ));
+    }
+    tx(db, |db| {
+        let item = get(db, key)?.ok_or_else(|| err("No such note"))?;
+        if item.state != State::Live {
+            return Err(err("Only a live note takes index keys"));
+        }
+        let keys = if item.keys.is_empty() {
+            String::from(extra)
+        } else {
+            format!("{}\n{extra}", item.keys)
+        };
+        if keys.len() > cfg.max_body {
+            return Err(err("Index keys over the size limit"));
+        }
+        db.exec(
+            "INSERT INTO smriti_mem_fts(smriti_mem_fts, rowid, body, keys) VALUES('delete', ?, ?, ?)",
+            &[
+                item.id.into(),
+                item.body.as_str().into(),
+                item.keys.as_str().into(),
+            ],
+        )?;
+        db.exec(
+            "UPDATE smriti_mem_item SET keys = ? WHERE id = ?",
+            &[keys.as_str().into(), item.id.into()],
+        )?;
+        db.exec(
+            "INSERT INTO smriti_mem_fts(rowid, body, keys) VALUES(?, ?, ?)",
+            &[
+                item.id.into(),
+                item.body.as_str().into(),
+                keys.as_str().into(),
+            ],
+        )?;
+        Ok(())
+    })
+}
+
+/// Writes many notes in one transaction, the vectors with one read and one write per segment rather than
+/// per note: for an import, or a host that embeds a batch. The same rules as [`write`] for each note.
+/// Returns how many were new.
+pub fn write_many(
+    db: &mut dyn Db,
+    cfg: &Config,
+    notes: &[(Note, Option<Vec<f32>>)],
+    model: &str,
+) -> Result<usize> {
+    for (note, _) in notes {
+        check_note(cfg, note)?;
+    }
+    tx(db, |db| {
+        let mut added = 0;
+        let mut pending: Vec<(i64, i64, &[f32])> = Vec::new();
+        for (note, v) in notes {
+            let w = insert(db, cfg, note, None)?;
+            added += w.new as usize;
+            if let (true, Some(v)) = (w.new, v) {
+                let code = section_code(db, note.section, false)?
+                    .ok_or_else(|| err("Section vanished"))?;
+                pending.push((w.id, code, v.as_slice()));
+            }
+        }
+        if pending.is_empty() {
+            return Ok(added);
+        }
+        if pending.iter().any(|p| p.2.len() < cfg.dim)
+            || cfg.dim == 0
+            || model.is_empty()
+            || model.contains('|')
+        {
+            return Err(err(
+                "Vector shorter than the configured dimension, or no model named",
+            ));
+        }
+        let tag = vector_tag(model, cfg);
+        match meta(db, "vectors")? {
+            Some(stored) if stored != tag => {
+                return Err(err("Stored vectors are another model's; re-embed first"));
+            }
+            Some(_) => {}
+            None => {
+                db.exec(
+                    "INSERT INTO smriti_mem_meta(k, v) VALUES('vectors', ?)",
+                    &[tag.as_str().into()],
+                )?;
+            }
+        }
+        pending.sort_by_key(|p| p.0);
+        let mut at = 0;
+        let mut q = vec![0i8; cfg.dim];
+        while at < pending.len() {
+            let seg = pending[at].0 / SEGMENT;
+            let (dim, mut tags, mut vecs) = segment(db, seg)?
+                .unwrap_or_else(|| (cfg.dim, vec![0u8; SEGMENT as usize], Vec::new()));
+            if dim != cfg.dim {
+                return Err(err("A vector segment has another dimension"));
+            }
+            while at < pending.len() && pending[at].0 / SEGMENT == seg {
+                let (id, code, v) = pending[at];
+                let slot = (id % SEGMENT) as usize;
+                vector::quantize(v, dim, cfg.scale, &mut q);
+                if vecs.len() < (slot + 1) * dim {
+                    vecs.resize((slot + 1) * dim, 0);
+                }
+                vecs[slot * dim..(slot + 1) * dim].copy_from_slice(&vector::to_bytes(&q));
+                tags[slot] = code as u8;
+                db.exec(
+                    "UPDATE smriti_mem_item SET vec = 1 WHERE id = ?",
+                    &[id.into()],
+                )?;
+                at += 1;
+            }
+            put_segment(db, seg, dim, tags, vecs)?;
+        }
+        Ok(added)
+    })
+}

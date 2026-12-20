@@ -1,0 +1,1785 @@
+C	a	-4448
+C	aa	-6107
+C	aam	-8035
+C	aama	-8323
+C	aapa	-7918
+C	aavu	-8323
+C	ac	-7282
+C	acha	-7918
+C	ad	-6857
+C	ade	-8169
+C	adi	-6183
+C	ag	-8169
+C	aga	-8323
+C	age	-7812
+C	ai	-7717
+C	ain	-7550
+C	al	-8169
+C	am	-7342
+C	ama	-7630
+C	amaa	-7170
+C	amm	-7407
+C	an	-6937
+C	ana	-7342
+C	ang	-7918
+C	anga	-7476
+C	ani	-8323
+C	annu	-8323
+C	anu	-6401
+C	ap	-5615
+C	apa	-8169
+C	app	-8323
+C	appa	-7407
+C	ar	-6937
+C	araa	-7918
+C	are	-8323
+C	aru	-7476
+C	as	-8169
+C	at	-8169
+C	attu	-8169
+C	av	-8035
+C	ava	-6426
+C	aya	-8323
+C	azhu	-7407
+C	b	-7224
+C	ba	-7119
+C	ban	-8323
+C	baya	-7918
+C	be	-7812
+C	bi	-6937
+C	ble	-7224
+C	bo	-8323
+C	c	-6265
+C	ca	-6937
+C	car	-8169
+C	care	-7918
+C	ce	-7070
+C	cen	-8169
+C	cep	-8323
+C	ch	-7070
+C	cha	-6896
+C	chaa	-7550
+C	chai	-8323
+C	che	-8323
+C	chi	-6618
+C	chu	-6020
+C	cia	-8323
+C	ck	-8323
+C	cla	-8169
+C	clo	-8035
+C	co	-6588
+C	com	-7476
+C	con	-6477
+C	cou	-7812
+C	cr	-7550
+C	ct	-7550
+C	cti	-8169
+C	ctio	-8169
+C	cu	-8035
+C	d	-4842
+C	da	-6089
+C	daa	-6477
+C	daad	-8323
+C	dai	-7282
+C	dak	-8169
+C	dala	-7550
+C	dam	-7282
+C	damo	-8323
+C	danu	-8169
+C	dave	-8169
+C	day	-8323
+C	de	-6979
+C	den	-8169
+C	der	-7918
+C	dha	-7070
+C	dhaa	-6747
+C	dhai	-7170
+C	dhan	-8323
+C	dhe	-6531
+C	dhi	-6937
+C	dhu	-5550
+C	dhun	-7918
+C	di	-6144
+C	dik	-7550
+C	ding	-7630
+C	do	-7717
+C	dra	-7918
+C	dri	-8169
+C	ds	-7224
+C	du	-5396
+C	dum	-7070
+C	dut	-7407
+C	e	-4847
+C	ea	-8323
+C	eat	-8169
+C	ect	-8323
+C	ed	-5824
+C	edu	-6244
+C	el	-7119
+C	en	-7024
+C	eng	-7918
+C	ent	-8035
+C	ep	-7630
+C	er	-6331
+C	era	-8169
+C	eri	-7918
+C	es	-5852
+C	et	-8035
+C	eve	-8169
+C	ex	-8323
+C	ezhu	-8169
+C	f	-6203
+C	fa	-8323
+C	fai	-8035
+C	fec	-7918
+C	fi	-7812
+C	fla	-8323
+C	fo	-7282
+C	for	-7224
+C	fu	-7342
+C	g	-6354
+C	ga	-5866
+C	gaa	-7224
+C	gal	-7224
+C	galu	-8169
+C	gava	-8323
+C	ge	-7476
+C	ger	-7918
+C	get	-8035
+C	gga	-7918
+C	gh	-7812
+C	gi	-6588
+C	gra	-7476
+C	gu	-7476
+C	gul	-8323
+C	gum	-8035
+C	h	-6477
+C	ha	-6183
+C	haa	-6504
+C	hai	-6559
+C	ham	-7918
+C	han	-8169
+C	hap	-8169
+C	har	-7550
+C	he	-7812
+C	hea	-8035
+C	hel	-7918
+C	her	-7630
+C	hi	-6354
+C	hit	-8323
+C	ho	-8035
+C	ht	-7630
+C	hu	-5104
+C	hula	-6783
+C	i	-5490
+C	ia	-7918
+C	ic	-8323
+C	icha	-8169
+C	ichu	-8323
+C	ida	-7918
+C	ies	-7812
+C	ik	-7918
+C	ikka	-7812
+C	il	-6857
+C	ill	-8323
+C	in	-5745
+C	ing	-6714
+C	io	-7717
+C	ion	-6588
+C	ir	-6979
+C	iraa	-7476
+C	iru	-5684
+C	ive	-7476
+C	iy	-7918
+C	iya	-7070
+C	iyaa	-6714
+C	iyai	-8169
+C	iyum	-8035
+C	izhu	-8035
+C	ja	-8035
+C	jec	-7918
+C	k	-5490
+C	ka	-4889
+C	kaa	-5838
+C	kaar	-7812
+C	kada	-7918
+C	kadi	-7918
+C	kag	-8169
+C	kai	-7476
+C	kal	-8035
+C	kam	-7407
+C	kan	-8323
+C	kanu	-6559
+C	kap	-8169
+C	kav	-7918
+C	kava	-8323
+C	kave	-8169
+C	ke	-6747
+C	kedk	-7918
+C	kee	-7717
+C	kek	-6896
+C	kekk	-8169
+C	ket	-6979
+C	ki	-5988
+C	kin	-7918
+C	king	-8323
+C	kira	-6531
+C	kire	-8035
+C	kka	-5202
+C	kkaa	-6588
+C	kkai	-7550
+C	kki	-6354
+C	kko	-6477
+C	kku	-5040
+C	ko	-6937
+C	kod	-7476
+C	kodu	-7342
+C	kol	-8035
+C	koo	-6747
+C	koop	-8169
+C	ks	-7282
+C	ku	-5084
+C	kudi	-7630
+C	kudu	-7170
+C	kum	-6937
+C	kura	-8323
+C	l	-4531
+C	la	-4806
+C	laa	-6089
+C	laam	-6037
+C	lad	-7630
+C	lai	-5784
+C	lam	-6286
+C	lama	-7070
+C	lar	-8169
+C	lava	-8323
+C	ld	-7717
+C	le	-6618
+C	ler	-8323
+C	let	-7812
+C	li	-6004
+C	ling	-7342
+C	lla	-7170
+C	llai	-8323
+C	lle	-8035
+C	lli	-7550
+C	lls	-8323
+C	lly	-7717
+C	lo	-7342
+C	ls	-7119
+C	lt	-7918
+C	lu	-6504
+C	ly	-6244
+C	m	-4353
+C	ma	-5202
+C	maa	-5173
+C	mad	-7476
+C	mai	-7119
+C	mal	-8169
+C	mar	-8169
+C	mara	-7550
+C	maru	-8035
+C	mat	-7812
+C	mate	-8323
+C	mbo	-8169
+C	mbu	-7812
+C	me	-6588
+C	medi	-8035
+C	mee	-8035
+C	mi	-6401
+C	ming	-8323
+C	mira	-8323
+C	mma	-7717
+C	mmaa	-7342
+C	mnaa	-7812
+C	mnu	-6857
+C	mo	-7630
+C	moo	-7282
+C	mp	-7717
+C	ms	-7630
+C	mu	-6451
+C	mudi	-7119
+C	n	-3708
+C	na	-5571
+C	naa	-5838
+C	naal	-8169
+C	nada	-7282
+C	nadu	-8323
+C	nai	-6426
+C	nal	-7342
+C	nam	-7224
+C	nama	-8323
+C	nan	-7342
+C	nce	-6937
+C	nd	-5956
+C	nda	-7342
+C	ndaa	-7812
+C	ndai	-7918
+C	nde	-7717
+C	ndha	-7717
+C	ndhu	-7070
+C	ndi	-7070
+C	ndra	-8323
+C	ndu	-6783
+C	ne	-6857
+C	nee	-7224
+C	nera	-8035
+C	ng	-5009
+C	nga	-5696
+C	nge	-8323
+C	ngg	-8169
+C	ngga	-5396
+C	nggi	-7476
+C	nggu	-8035
+C	ngi	-7918
+C	ngs	-8323
+C	ni	-6531
+C	nina	-7630
+C	ning	-7550
+C	njja	-8323
+C	njju	-8035
+C	nk	-7282
+C	nn	-7282
+C	nna	-7407
+C	nnaa	-8035
+C	nne	-8169
+C	nni	-6819
+C	not	-8323
+C	ns	-6183
+C	nt	-6747
+C	nta	-8323
+C	nte	-7918
+C	nu	-5255
+C	num	-7717
+C	o	-6531
+C	ob	-7812
+C	odi	-8035
+C	of	-8169
+C	on	-7170
+C	ons	-8035
+C	ooda	-7812
+C	op	-8169
+C	or	-7918
+C	oru	-7630
+C	ous	-8035
+C	out	-8035
+C	ove	-8169
+C	p	-5582
+C	pa	-4868
+C	paa	-5327
+C	paar	-7282
+C	pada	-7407
+C	padi	-6783
+C	padu	-7224
+C	pai	-7717
+C	pak	-7550
+C	pan	-6354
+C	pand	-8169
+C	par	-6681
+C	para	-7630
+C	pas	-8035
+C	patt	-8035
+C	paya	-6937
+C	pe	-5940
+C	pea	-8169
+C	pec	-8323
+C	pen	-8035
+C	per	-8323
+C	peri	-7630
+C	peru	-7918
+C	pesa	-7476
+C	pesu	-7224
+C	pet	-7918
+C	pi	-6144
+C	pid	-8323
+C	pida	-7630
+C	pidi	-7630
+C	pidu	-8035
+C	pin	-8323
+C	pir	-7476
+C	piri	-8035
+C	pl	-7630
+C	pla	-7407
+C	plo	-8323
+C	po	-5824
+C	poda	-8323
+C	poi	-7476
+C	pom	-8035
+C	poo	-7342
+C	por	-7282
+C	pos	-8323
+C	pot	-8169
+C	poyi	-8035
+C	pp	-7224
+C	ppa	-6979
+C	ppaa	-6783
+C	ppi	-6531
+C	ppo	-7407
+C	ppu	-6714
+C	pr	-7024
+C	pra	-7550
+C	pre	-7550
+C	pri	-7717
+C	pro	-6857
+C	pu	-6559
+C	puri	-8035
+C	q	-7918
+C	r	-4664
+C	ra	-5838
+C	raa	-6477
+C	raan	-7476
+C	rad	-6354
+C	raga	-8169
+C	rai	-6331
+C	rak	-8323
+C	ral	-8169
+C	ram	-7282
+C	rang	-8323
+C	rate	-8035
+C	ratt	-8035
+C	rd	-7224
+C	re	-6244
+C	rea	-7812
+C	ree	-8323
+C	ren	-6681
+C	rep	-8323
+C	req	-8035
+C	res	-8169
+C	ret	-8323
+C	ri	-5561
+C	ring	-7630
+C	rk	-7550
+C	rki	-8035
+C	rm	-7550
+C	ro	-7407
+C	rou	-8323
+C	rpa	-8323
+C	rs	-6747
+C	rt	-6857
+C	rtt	-8169
+C	ru	-6354
+C	ruk	-7119
+C	rum	-7717
+C	rund	-8169
+C	ry	-7282
+C	s	-3973
+C	sa	-6354
+C	saa	-6265
+C	saap	-8035
+C	sai	-8169
+C	sand	-7630
+C	sap	-7224
+C	sari	-7407
+C	se	-6164
+C	sed	-8323
+C	sel	-7550
+C	ser	-7342
+C	ses	-7918
+C	sett	-8035
+C	sey	-6819
+C	sh	-6747
+C	sha	-7170
+C	shaa	-8169
+C	shi	-7476
+C	si	-5925
+C	sit	-8169
+C	siya	-8323
+C	sla	-8169
+C	so	-6937
+C	sol	-5433
+C	some	-8323
+C	son	-7170
+C	spe	-7918
+C	spo	-8035
+C	ss	-7630
+C	st	-6308
+C	sta	-7170
+C	sti	-8169
+C	su	-6857
+C	sub	-8323
+C	sure	-8169
+C	t	-4265
+C	ta	-6107
+C	taa	-7550
+C	tac	-8169
+C	tai	-7717
+C	tan	-8323
+C	tap	-8035
+C	tar	-7812
+C	te	-6308
+C	tea	-8035
+C	tec	-8323
+C	ted	-6979
+C	tem	-8323
+C	ter	-6504
+C	teri	-8169
+C	th	-7224
+C	tha	-5684
+C	thaa	-7224
+C	thai	-8035
+C	tham	-8169
+C	the	-6819
+C	thee	-7550
+C	ther	-6937
+C	thev	-8169
+C	thi	-6144
+C	thir	-8169
+C	tho	-6477
+C	thod	-8169
+C	thoo	-6979
+C	thu	-7119
+C	thuk	-8323
+C	ti	-6618
+C	tic	-8035
+C	tik	-8323
+C	ting	-7170
+C	tion	-7224
+C	tira	-8323
+C	tire	-8323
+C	tive	-8035
+C	tle	-8035
+C	tly	-7812
+C	to	-7224
+C	tor	-8035
+C	tr	-8169
+C	tra	-7170
+C	tre	-8323
+C	tro	-8323
+C	tru	-8035
+C	ts	-5838
+C	tt	-6331
+C	tta	-5319
+C	ttaa	-6144
+C	ttai	-6896
+C	tte	-6783
+C	ttha	-7282
+C	tthi	-7024
+C	tthu	-6089
+C	tti	-5758
+C	ttu	-5188
+C	tu	-6857
+C	tula	-8169
+C	ture	-8169
+C	ty	-6504
+C	u	-6223
+C	ua	-8323
+C	uc	-8323
+C	uda	-7407
+C	udha	-8169
+C	uk	-7119
+C	ul	-8323
+C	um	-8323
+C	un	-7224
+C	una	-7918
+C	und	-8323
+C	uni	-8323
+C	up	-8323
+C	uraa	-7812
+C	ure	-7630
+C	us	-8169
+C	use	-7717
+C	ut	-8323
+C	ute	-8323
+C	utt	-8035
+C	v	-7070
+C	va	-5423
+C	vaa	-5561
+C	vad	-7224
+C	vai	-6144
+C	vaik	-7812
+C	vand	-7630
+C	vang	-7282
+C	vara	-7476
+C	varu	-6896
+C	ve	-6037
+C	ved	-8035
+C	vedi	-7812
+C	vee	-7119
+C	vek	-8323
+C	vep	-8035
+C	ver	-7812
+C	ves	-8169
+C	vi	-5379
+C	vila	-6559
+C	vile	-8323
+C	vish	-8169
+C	vo	-7918
+C	voda	-8323
+C	vu	-7024
+C	vula	-8323
+C	vum	-7407
+C	w	-8035
+C	wa	-7224
+C	we	-8169
+C	wor	-7282
+C	x	-6072
+C	xi	-7812
+C	y	-7812
+C	ya	-6089
+C	yaa	-5500
+C	yai	-6531
+C	yam	-7476
+C	yap	-8035
+C	yatt	-8323
+C	yava	-8169
+C	ye	-7918
+C	yi	-7918
+C	yil	-7717
+C	yila	-6714
+C	yo	-7630
+C	yum	-6377
+C	yya	-7630
+C	zha	-7407
+C	zhan	-8323
+C	zhi	-8323
+C	zhu	-7282
+R	1aa,la,$	ல	0
+R	1aa,ma,$	ம	0
+R	1ga,lai,$	ளை	0
+R	1ka,lam,$	லம்	-375
+R	1ri,ya,$	ய	-606
+R	2^,a,tt	அ	0
+R	2^,co,mm	க	-87
+R	2^,ma,tt	ம	-87
+R	3^,t,r	ட்	0
+R	3^,va,n	வ	-223
+R	3a,lai,$	ளை	-663
+R	3a,ru,$	ரு	-427
+R	3l,la,$	லா	-659
+R	3r,e,$		-318
+R	4,a,$		-147
+R	4,a,c	அ	0
+R	4,a,d	அ	0
+R	4,a,k	அ	0
+R	4,a,l	அ	0
+R	4,a,m	அ	0
+R	4,a,v	அ	0
+R	4,ad,h	அ	0
+R	4,an,$	ன்	0
+R	4,ch,$	ச்	0
+R	4,co,m	க	-223
+R	4,da,$	ட	-442
+R	4,e,$		-125
+R	4,e,n	எ	-19
+R	4,e,x	எ	0
+R	4,f,$	ஃப்	0
+R	4,f,t	ஃப்	0
+R	4,for,m	பார்	0
+R	4,h,$		-125
+R	4,i,$		-87
+R	4,i,r	இ	0
+R	4,lai,y	லை	-87
+R	4,le,$	பிள்	-268
+R	4,ma,n	ம	-61
+R	4,ma,r	ம	-154
+R	4,na,n	ன	-405
+R	4,naa,l	னா	-288
+R	4,ne,$	னே	-531
+R	4,nna,$	ன்னா	-87
+R	4,p,$	ப்	-77
+R	4,p,a	ப	-167
+R	4,p,r	ப்	-182
+R	4,para,v	பர	0
+R	4,pe,n	பெ	-223
+R	4,po,g	பொ	-575
+R	4,po,t	பொ	-95
+R	4,por,t	போர்	0
+R	4,pr,e	பிரி	-606
+R	4,r,e	ர்	-236
+R	4,ra,$	ரா	-310
+R	4,ra,d	ர	-167
+R	4,raa,$	ரா	-405
+R	4,raa,n	றா	-65
+R	4,rai,$	ரை	-172
+R	4,rai,y	ரை	-105
+R	4,re,n	ரெ	-87
+R	4,rt,$	ர்ட்	0
+R	4,sa,n	ச	-318
+R	4,so,l	சோ	-693
+R	4,ta,$	ட்டா	-916
+R	4,ta,l	ட்ட	-357
+R	4,te,r	டெ	-223
+R	4,th,a	த	0
+R	4,the,r	தெ	-223
+R	4,tra,n	டிரா	0
+R	4,u,$		-1204
+R	4,u,l	உ	0
+R	4,u,n	உ	-95
+R	5^,ar,	ஆர்	0
+R	5^,c,	க்	-693
+R	5^,ca,	கே	-167
+R	5^,de,	டெ	-201
+R	5^,e,	எ	-14
+R	5^,h,		-1224
+R	5^,i,	இ	-24
+R	5^,ko,	கோ	-375
+R	5^,le,	லெ	-95
+R	5^,na,	ந	-95
+R	5^,ni,	நி	0
+R	5^,o,	ஒ	-105
+R	5^,p,	ப	-724
+R	5^,pla,	பிளே	-619
+R	5^,ra,	ர	-827
+R	5^,ser,	சேர்	-539
+R	5^,sha,	ஷா	-762
+R	5^,t,	ட்	-470
+R	5^,ta,	டா	-486
+R	5^,te,	டெ	0
+R	5^,th,	த	-143
+R	5^,tra,	டிரா	0
+R	5^,u,	உ	-87
+R	5^,wor,	வர்	-693
+R	5a,da,	ட	-111
+R	5a,na,	ன	-85
+R	5a,p,	ப்	0
+R	5a,rai,	ரை	-41
+R	5h,t,	ட்	-288
+R	5i,c,	க்	0
+R	5i,cha,	ச்ச	-606
+R	5i,na,	ன	-95
+R	5l,ed,	ட்	0
+R	5l,lai,	லை	0
+R	5m,s,	ஸ்	-201
+R	5n,d,	ட்	-241
+R	5n,g,	ங்	0
+R	5n,na,	ன	-38
+R	5n,ni,	னி	0
+R	5p,er,	பர்	-105
+R	5r,e,		-318
+R	5r,n,	ன்	-241
+R	5s,e,		-125
+R	5t,ed,	டட்	0
+R	5t,er,	டர்	0
+R	5t,h,		-288
+R	5t,ing,	டிங்	0
+R	5t,ta,	டா	-435
+R	5t,te,	டெ	-693
+R	5u,la,	ல	-109
+R	5u,raa,	றா	0
+R	6,a,	அ	-141
+R	6,aa,	ஆ	0
+R	6,aam,	லாம்	0
+R	6,aama,	காம	-182
+R	6,aapa,	ஆப	0
+R	6,aavu,	மாவு	0
+R	6,ac,	ஆக்	0
+R	6,acha,	ச்ச	-588
+R	6,ad,	அ	-123
+R	6,ade,	டே	-154
+R	6,adi,	அடி	-20
+R	6,ag,	க்	0
+R	6,aga,	அக	-182
+R	6,age,	ஏஜ	-1204
+R	6,ai,	டெயி	-1012
+R	6,ain,	யின்	0
+R	6,al,	கள்	-847
+R	6,am,	ம்	0
+R	6,ama,	மா	-87
+R	6,amaa,	மா	0
+R	6,amm,	அம்	0
+R	6,an,	ன்	-288
+R	6,ana,	ன	-134
+R	6,ang,	ங்	0
+R	6,anga,	ங்க	0
+R	6,ani,	னி	-182
+R	6,annu,	ண்ணு	0
+R	6,anu,	அனு	0
+R	6,ap,	அப்	-11
+R	6,apa,	அப	-154
+R	6,app,	அப்	-405
+R	6,appa,	ப்ப	0
+R	6,ar,	ஆர்	-405
+R	6,araa,	ரா	0
+R	6,are,	பேர்	-405
+R	6,aru,	று	0
+R	6,as,	ஏசி	-1253
+R	6,at,	ட்	-154
+R	6,attu,	ட்டு	0
+R	6,av,	அவ	0
+R	6,ava,	அவ	0
+R	6,aya,	ய	0
+R	6,azhu,	அழு	0
+R	6,b,	பி	-182
+R	6,ba,	ப	-357
+R	6,ban,	பேண்	-693
+R	6,baya,	பய	0
+R	6,be,	பெ	0
+R	6,bi,	பி	0
+R	6,ble,	பிள்	0
+R	6,bo,	போ	-405
+R	6,c,	க்	-187
+R	6,ca,	கே	-780
+R	6,car,	கார்	0
+R	6,care,	கேர்	0
+R	6,ce,	ஸ்	-49
+R	6,cen,	சென்	0
+R	6,cep,	செப்	0
+R	6,ch,	ச்	-211
+R	6,cha,	ச்ச	-916
+R	6,chaa,	ச்சா	0
+R	6,chai,	ச்சை	-405
+R	6,che,	ச்சே	-693
+R	6,chi,	ச்சி	0
+R	6,chu,	ச்சு	0
+R	6,cia,	ஷிய	-405
+R	6,ck,	க்	0
+R	6,cla,	கிளா	0
+R	6,clo,	குளோ	0
+R	6,co,	க	-636
+R	6,com,	காம்	0
+R	6,con,	கன்	-342
+R	6,cou,	கவு	-223
+R	6,cr,	கிரி	-167
+R	6,ct,	க்ட்	-80
+R	6,cti,	க்டி	0
+R	6,ctio,	க்ஷ	0
+R	6,cu,	கியூ	-288
+R	6,d,	ட்	-69
+R	6,da,	ட	-241
+R	6,daa,	டா	0
+R	6,daad,	டா	0
+R	6,dai,	டை	0
+R	6,dak,	டக்	0
+R	6,dala,	டலா	0
+R	6,dam,	டம்	0
+R	6,damo,	டமோ	0
+R	6,danu,	டனு	0
+R	6,dave,	டவே	0
+R	6,day,	டே	0
+R	6,de,	டெ	-738
+R	6,den,	டென்	-560
+R	6,der,	டர்	0
+R	6,dha,	த	-100
+R	6,dhaa,	தா	0
+R	6,dhai,	தை	0
+R	6,dhan,	தன்	0
+R	6,dhe,	தே	0
+R	6,dhi,	தி	0
+R	6,dhu,	து	0
+R	6,dhun,	துன்	0
+R	6,di,	டி	0
+R	6,dik,	டிக்	0
+R	6,ding,	டிங்	0
+R	6,do,	டோ	0
+R	6,dra,	டிரா	-405
+R	6,dri,	டிரை	-560
+R	6,ds,	ட்ஸ்	0
+R	6,du,	டு	0
+R	6,dum,	டும்	0
+R	6,dut,	டுத்	0
+R	6,e,	எ	-333
+R	6,ea,	யேட்	-693
+R	6,eat,	ஈட்	-847
+R	6,ect,	க்ட்	0
+R	6,ed,	ட்	-320
+R	6,edu,	எடு	0
+R	6,el,	எல்	-51
+R	6,en,	ன்	-201
+R	6,eng,	எங்	0
+R	6,ent,	ண்ட்	0
+R	6,ep,	எப்	0
+R	6,er,	டர்	-693
+R	6,era,	ரேட்	-847
+R	6,eri,	எரி	0
+R	6,es,	ஸ்	0
+R	6,et,	கெட்	-134
+R	6,eve,	எவ	0
+R	6,ex,	எக்	0
+R	6,ezhu,	எழு	0
+R	6,f,	ஃப்	-386
+R	6,fa,	பா	-405
+R	6,fai,	பெயி	-693
+R	6,fec,	பெக்	0
+R	6,fi,	பி	-916
+R	6,fla,	பிளே	-405
+R	6,fo,	ஃபா	-1041
+R	6,for,	பார்	-405
+R	6,fu,	ஃபு	0
+R	6,g,	ங்	-178
+R	6,ga,	க	-14
+R	6,gaa,	கா	0
+R	6,gal,	கள்	0
+R	6,galu,	களு	0
+R	6,gava,	கவ	0
+R	6,ge,	ஜ்	-442
+R	6,ger,	கர்	0
+R	6,get,	கெட்	0
+R	6,gga,	ங்க	0
+R	6,gh,	க்	0
+R	6,gi,	கி	0
+R	6,gra,	கிரா	0
+R	6,gu,	கு	0
+R	6,gul,	குல்	0
+R	6,gum,	கும்	0
+R	6,h,		-502
+R	6,ha,	த	0
+R	6,haa,	தா	-27
+R	6,hai,	தை	-29
+R	6,ham,	தம்	0
+R	6,han,	ஹேண்	-154
+R	6,hap,	ஹேப்	0
+R	6,har,	ஹார்	-262
+R	6,he,	தே	-223
+R	6,hea,	ஹெ	-470
+R	6,hel,	ஹெல்	0
+R	6,her,	தர்	0
+R	6,hi,	தி	-24
+R	6,hit,	ஹிட்	-405
+R	6,ho,	ஹோ	-134
+R	6,ht,	ட்	0
+R	6,hu,	து	0
+R	6,hula,	துல	0
+R	6,i,	இ	-194
+R	6,ia,	யா	-1099
+R	6,ic,	பிக்	-182
+R	6,icha,	ச்சா	0
+R	6,ichu,	ச்சு	0
+R	6,ida,	இட	-118
+R	6,ies,	டீஸ்	0
+R	6,ik,	க்	0
+R	6,ikka,	க்க	0
+R	6,il,	இல்	0
+R	6,ill,	இல்	0
+R	6,in,	இன்	-65
+R	6,ing,	டிங்	-405
+R	6,io,	ஷ	0
+R	6,ion,	ஷன்	0
+R	6,ir,	இரு	0
+R	6,iraa,	கிறா	0
+R	6,iru,	இரு	0
+R	6,ive,	டிவ்	0
+R	6,iy,	ய	0
+R	6,iya,	ய	0
+R	6,iyaa,	யா	0
+R	6,iyai,	யை	0
+R	6,iyum,	யும்	0
+R	6,izhu,	இழு	0
+R	6,ja,	ஜா	-288
+R	6,jec,	ஜெக்	0
+R	6,k,	க்	-30
+R	6,ka,	க	-5
+R	6,kaa,	கா	0
+R	6,kaar,	கார்	0
+R	6,kada,	கட	0
+R	6,kadi,	கடி	0
+R	6,kag,	காக்	0
+R	6,kai,	கை	0
+R	6,kal,	கள்	0
+R	6,kam,	கம்	0
+R	6,kan,	கண்	-182
+R	6,kanu,	கணு	0
+R	6,kap,	கப்	0
+R	6,kav,	கவ	-251
+R	6,kava,	கவ	0
+R	6,kave,	கவே	0
+R	6,ke,	கே	-276
+R	6,kedk,	கேட்	0
+R	6,kee,	கீ	0
+R	6,kek,	கேக்	0
+R	6,kekk,	கேக்	0
+R	6,ket,	கெட்	0
+R	6,ki,	கி	-16
+R	6,kin,	க்கி	-251
+R	6,king,	கிங்	0
+R	6,kira,	கிற	0
+R	6,kire,	கிறே	-134
+R	6,kka,	க்க	0
+R	6,kkaa,	க்கா	0
+R	6,kkai,	க்கை	0
+R	6,kki,	க்கி	0
+R	6,kko,	க்கோ	0
+R	6,kku,	க்கு	0
+R	6,ko,	கோ	-539
+R	6,kod,	கொடு	0
+R	6,kodu,	கொடு	0
+R	6,kol,	கொள்	0
+R	6,koo,	கூ	0
+R	6,koop,	கூப்	0
+R	6,ks,	க்ஸ்	0
+R	6,ku,	கு	0
+R	6,kudi,	குடி	0
+R	6,kudu,	குடு	0
+R	6,kum,	கும்	0
+R	6,kura,	குற	0
+R	6,l,	ல்	-19
+R	6,la,	ல	-239
+R	6,laa,	லா	-18
+R	6,laam,	லாம்	0
+R	6,lad,	ல	0
+R	6,lai,	லை	-323
+R	6,lam,	லம்	-115
+R	6,lama,	லாமா	0
+R	6,lar,	லர்	-154
+R	6,lava,	லவ	0
+R	6,ld,	ல்ட்	0
+R	6,le,	பிள்	-857
+R	6,ler,	லர்	0
+R	6,let,	லெட்	0
+R	6,li,	லி	0
+R	6,ling,	லிங்	0
+R	6,lla,	ள்ள	0
+R	6,llai,	ள்ளை	0
+R	6,lle,	ல்லே	-134
+R	6,lli,	ள்ளி	0
+R	6,lls,	ல்ஸ்	0
+R	6,lly,	லி	-95
+R	6,lo,	லோ	0
+R	6,ls,	ல்ஸ்	0
+R	6,lt,	ல்ட்	0
+R	6,lu,	லு	-27
+R	6,ly,	லி	0
+R	6,m,	ம்	-13
+R	6,ma,	ம	-298
+R	6,maa,	மா	0
+R	6,mad,	ம	0
+R	6,mai,	மை	-598
+R	6,mal,	மல்	0
+R	6,mar,	மார்	0
+R	6,mara,	மறை	0
+R	6,maru,	மரு	0
+R	6,mat,	மேட்	0
+R	6,mate,	மேட்	0
+R	6,mbo,	ம்போ	0
+R	6,mbu,	ம்பு	0
+R	6,me,	மெ	0
+R	6,medi,	மெடி	0
+R	6,mee,	மீ	0
+R	6,mi,	மி	0
+R	6,ming,	மிங்	0
+R	6,mira,	மிர	0
+R	6,mma,	ம்மா	0
+R	6,mmaa,	ம்மா	0
+R	6,mnaa,	ம்னா	0
+R	6,mnu,	ம்னு	0
+R	6,mo,	மோ	-87
+R	6,moo,	மூ	0
+R	6,mp,	ம்ப்	0
+R	6,ms,	ம்ஸ்	0
+R	6,mu,	மு	-26
+R	6,mudi,	முடி	0
+R	6,n,	ன்	-12
+R	6,na,	ன	-213
+R	6,naa,	னா	-102
+R	6,naal,	நாளு	-1253
+R	6,nada,	நட	0
+R	6,nadu,	நடு	-182
+R	6,nai,	னை	-105
+R	6,nal,	நல்	0
+R	6,nam,	நம்	0
+R	6,nama,	நம	0
+R	6,nan,	நண்	-65
+R	6,nce,	ன்ஸ்	0
+R	6,nd,	ண்ட்	0
+R	6,nda,	ண்டா	-575
+R	6,ndaa,	ண்டா	0
+R	6,ndai,	ண்டை	0
+R	6,nde,	ண்ட	-318
+R	6,ndha,	ந்த	0
+R	6,ndhu,	ந்து	0
+R	6,ndi,	ண்டி	0
+R	6,ndra,	ன்ற	0
+R	6,ndu,	ண்டு	0
+R	6,ne,	னே	-773
+R	6,nee,	நீ	0
+R	6,nera,	நேர	0
+R	6,ng,	ங்	0
+R	6,nga,	ங்க	-49
+R	6,nge,	ங்கே	0
+R	6,ngg,	ங்க	0
+R	6,ngga,	ங்க	0
+R	6,nggi,	ங்கி	0
+R	6,nggu,	ங்கு	0
+R	6,ngi,	ங்கி	0
+R	6,ngs,	ங்ஸ்	0
+R	6,ni,	நி	-750
+R	6,nina,	நினை	0
+R	6,ning,	னிங்	0
+R	6,njja,	ஞ்ச	0
+R	6,njju,	ஞ்சு	0
+R	6,nk,	ங்க்	0
+R	6,nn,	ண்ண	0
+R	6,nna,	ன்னா	-310
+R	6,nnaa,	ண்ணா	0
+R	6,nne,	ன்னே	0
+R	6,nni,	ண்ணி	0
+R	6,not,	நோட்	-182
+R	6,ns,	ன்ஸ்	0
+R	6,nt,	ண்ட்	0
+R	6,nta,	ண்டெ	-693
+R	6,nte,	ண்ட	-118
+R	6,nu,	னு	0
+R	6,num,	ணும்	0
+R	6,o,	ஒ	-251
+R	6,ob,	ஆப்	-357
+R	6,odi,	ஒடி	-134
+R	6,of,	ஆஃ	-154
+R	6,on,	ன்	-54
+R	6,ons,	ன்ஸ்	0
+R	6,ooda,	கூட	0
+R	6,op,	அப்	-847
+R	6,or,	டர்	-1099
+R	6,oru,	ஒரு	0
+R	6,ous,	யஸ்	0
+R	6,out,	ஆட்	0
+R	6,ove,	ஓவ	-154
+R	6,p,	ப்	-472
+R	6,pa,	ப	-82
+R	6,paa,	பா	0
+R	6,paar,	பார்	0
+R	6,pada,	பட	0
+R	6,padi,	படி	0
+R	6,padu,	படு	0
+R	6,pai,	பெயி	-788
+R	6,pak,	பக்	0
+R	6,pan,	பண்	-24
+R	6,pand,	பன்	0
+R	6,par,	பார்	-33
+R	6,para,	பர	-182
+R	6,pas,	பாஸ்	-134
+R	6,patt,	பத்	0
+R	6,paya,	பய	0
+R	6,pe,	பெ	-80
+R	6,pea,	பிய	0
+R	6,pec,	பெக்	0
+R	6,pen,	பெண்	0
+R	6,per,	பீரி	0
+R	6,peri,	பெரி	0
+R	6,peru,	பெரு	0
+R	6,pesa,	பேச	-560
+R	6,pesu,	பேசு	0
+R	6,pet,	பெட்	0
+R	6,pi,	பி	-38
+R	6,pid,	பிடி	0
+R	6,pida,	பிட	0
+R	6,pidi,	பிடி	0
+R	6,pidu,	பிடு	0
+R	6,pin,	ப்பி	0
+R	6,pir,	பிர	0
+R	6,piri,	பிரி	0
+R	6,pl,	பிளெ	-875
+R	6,pla,	பிளா	-762
+R	6,plo,	புளோ	-405
+R	6,po,	பொ	-399
+R	6,poda,	பொட	-182
+R	6,poi,	பொய்	-693
+R	6,pom,	பொம்	0
+R	6,poo,	பூ	0
+R	6,por,	போர்	-194
+R	6,pos,	போஸ்	0
+R	6,pot,	போட்	0
+R	6,poyi,	போயி	0
+R	6,pp,	ப்ப	-118
+R	6,ppa,	ப்ப	-302
+R	6,ppaa,	ப்பா	0
+R	6,ppi,	ப்பி	0
+R	6,ppo,	ப்போ	0
+R	6,ppu,	ப்பு	0
+R	6,pr,	பிர	-1145
+R	6,pra,	பிரா	-80
+R	6,pre,	பிரெ	-167
+R	6,pri,	பிரி	-452
+R	6,pro,	புரோ	-550
+R	6,pu,	பு	0
+R	6,puri,	புரி	0
+R	6,q,	கு	-405
+R	6,r,	ர்	-53
+R	6,ra,	ர	-539
+R	6,raa,	றா	-460
+R	6,raan,	றான்	0
+R	6,rad,	ற	0
+R	6,raga,	ரக	0
+R	6,rai,	ரை	-350
+R	6,rak,	றக்	0
+R	6,ral,	ரல்	0
+R	6,ram,	ரம்	0
+R	6,rang,	ரங்	-182
+R	6,rate,	ரேட்	0
+R	6,ratt,	ரத்	0
+R	6,rd,	ர்ட்	0
+R	6,re,	ரெ	-437
+R	6,rea,	ரியா	-693
+R	6,ree,	ரீ	0
+R	6,ren,	றேன்	-102
+R	6,rep,	ரிப்	-182
+R	6,req,	ரிக்	0
+R	6,res,	ரெஸ்	-154
+R	6,ret,	ரெட்	0
+R	6,ri,	ரி	0
+R	6,ring,	ரிங்	0
+R	6,rk,	ர்க்	0
+R	6,rki,	ர்கி	0
+R	6,rm,	ர்ம்	0
+R	6,ro,	ரோ	0
+R	6,rou,	ரவு	-405
+R	6,rpa,	ற்ப	0
+R	6,rs,	ர்ஸ்	0
+R	6,rt,	ர்ட்	-167
+R	6,rtt,	ர்த்	0
+R	6,ru,	ரு	-265
+R	6,ruk,	ருக்	0
+R	6,rum,	ரும்	-95
+R	6,rund,	ருந்	0
+R	6,ry,	ரி	0
+R	6,s,	ஸ்	-33
+R	6,sa,	ச	-178
+R	6,saa,	சா	0
+R	6,saap,	சாப்	0
+R	6,sai,	செயி	-336
+R	6,sand,	சந்	0
+R	6,sap,	சப்	0
+R	6,sari,	சரி	0
+R	6,se,	செ	-19
+R	6,sed,	ஸ்ட்	0
+R	6,sel,	செல்	0
+R	6,ser,	சர்	-693
+R	6,ses,	ஸ்	0
+R	6,sett,	செத்	0
+R	6,sey,	செய்	0
+R	6,sh,	ஷ்	-35
+R	6,sha,	ஷா	-547
+R	6,shaa,	ஷா	0
+R	6,shi,	ஷி	0
+R	6,si,	சி	0
+R	6,sit,	சிட்	0
+R	6,siya,	சிய	0
+R	6,sla,	ஸ்லா	0
+R	6,so,	சொ	-613
+R	6,sol,	சொல்	0
+R	6,some,	சோம்	-182
+R	6,son,	சொன்	-54
+R	6,spe,	ஸ்பெ	-118
+R	6,spo,	ஸ்பா	0
+R	6,ss,	ஸ்	0
+R	6,st,	ஸ்ட்	0
+R	6,sta,	ஸ்டா	0
+R	6,sti,	ஸ்டி	0
+R	6,su,	சு	-214
+R	6,sub,	சப்	0
+R	6,sure,	ஷர்	-336
+R	6,t,	ட்	-53
+R	6,ta,	டா	-963
+R	6,taa,	டா	0
+R	6,tac,	டாக்	0
+R	6,tai,	டெயி	-606
+R	6,tan,	டன்	-693
+R	6,tap,	தப்	0
+R	6,tar,	டார்	0
+R	6,te,	டெ	-373
+R	6,tea,	டீ	-288
+R	6,tec,	டெக்	0
+R	6,ted,	டட்	0
+R	6,tem,	டெம்	0
+R	6,ter,	டர்	0
+R	6,teri,	தெரி	0
+R	6,th,	த	-325
+R	6,tha,	த	0
+R	6,thaa,	தா	0
+R	6,thai,	தை	0
+R	6,tham,	தம்	0
+R	6,the,	தெ	-523
+R	6,thee,	தீ	0
+R	6,ther,	தெரி	0
+R	6,thev,	தேவை	-336
+R	6,thi,	தி	-38
+R	6,thir,	திரு	0
+R	6,tho,	தொ	-54
+R	6,thod,	தொட	0
+R	6,thoo,	தூ	0
+R	6,thu,	து	-105
+R	6,thuk,	துக்	0
+R	6,ti,	டி	-663
+R	6,tic,	டிக்	-288
+R	6,tik,	டிக்	0
+R	6,ting,	டிங்	0
+R	6,tion,	ஷன்	0
+R	6,tira,	திரா	-405
+R	6,tire,	டைர்	-693
+R	6,tive,	டிவ்	0
+R	6,tle,	டில்	0
+R	6,tly,	ட்லி	0
+R	6,to,	டோ	-57
+R	6,tor,	டர்	0
+R	6,tr,	ட்ரெ	-847
+R	6,tra,	டிரா	-236
+R	6,tre,	ட்ரீ	-182
+R	6,tro,	ட்ரோ	0
+R	6,tru,	ட்ர	-693
+R	6,ts,	ட்ஸ்	0
+R	6,tt,	த்	0
+R	6,tta,	ட்ட	0
+R	6,ttaa,	ட்டா	-19
+R	6,ttai,	ட்டை	0
+R	6,tte,	ட்டே	0
+R	6,ttha,	த்த	0
+R	6,tthi,	த்தி	0
+R	6,tthu,	த்து	0
+R	6,tti,	ட்டி	0
+R	6,ttu,	ட்டு	0
+R	6,tu,	ட்டு	-550
+R	6,tula,	டுள	0
+R	6,ture,	சர்	0
+R	6,ty,	ட்டி	0
+R	6,u,	உ	-395
+R	6,ua,	ஸுவ	-1099
+R	6,uc,	டக்	0
+R	6,uda,	உட	0
+R	6,udha,	உத	0
+R	6,uk,	க்	0
+R	6,ul,	புல்	-405
+R	6,um,	ம்	-182
+R	6,un,	உண்	-811
+R	6,una,	உன	-251
+R	6,und,	அண்	0
+R	6,uni,	யூனி	-405
+R	6,up,	அப்	-405
+R	6,uraa,	குறா	0
+R	6,ure,	சர்	-288
+R	6,us,	டஸ்	-847
+R	6,use,	யூஸ்	-201
+R	6,ut,	யூட்	-693
+R	6,ute,	யூட்	0
+R	6,utt,	த்	0
+R	6,v,	வ	-272
+R	6,va,	வ	-47
+R	6,vaa,	வா	0
+R	6,vad,	வ	0
+R	6,vai,	வை	0
+R	6,vaik,	வைக்	0
+R	6,vand,	வந்	0
+R	6,vang,	வங்	0
+R	6,vara,	வர	0
+R	6,varu,	வரு	0
+R	6,ve,	வெ	-34
+R	6,ved,	வ்ட்	0
+R	6,vedi,	வெடி	0
+R	6,vee,	வீ	0
+R	6,vek,	வெக்	0
+R	6,vep,	வெப்	0
+R	6,ver,	வர்	0
+R	6,ves,	வ்ஸ்	0
+R	6,vi,	வி	0
+R	6,vila,	விளை	0
+R	6,vile,	விளெ	0
+R	6,vish,	விஷ	0
+R	6,vo,	வோ	0
+R	6,voda,	வோட	0
+R	6,vu,	வு	0
+R	6,vula,	வுல	0
+R	6,vum,	வும்	0
+R	6,w,	வ்	-981
+R	6,wa,	வா	0
+R	6,we,	வெ	-154
+R	6,wor,	வொர்	-636
+R	6,x,	க்ஸ்	0
+R	6,xi,	க்ஸி	0
+R	6,y,	ய	-916
+R	6,ya,	ய	-414
+R	6,yaa,	யா	0
+R	6,yai,	யை	0
+R	6,yam,	யம்	0
+R	6,yap,	யப்	0
+R	6,yatt,	யத்	0
+R	6,yava,	யவ	0
+R	6,ye,	யே	0
+R	6,yi,	யி	0
+R	6,yil,	யில்	0
+R	6,yila,	யில	0
+R	6,yo,	யோ	0
+R	6,yum,	யும்	0
+R	6,yya,	ய்ய	0
+R	6,zha,	ழ	0
+R	6,zhan,	ழந்	0
+R	6,zhi,	ழி	0
+R	6,zhu,	ழு	0
+D	aamir	ஆமிர்
+D	aanya	ஆன்ய
+D	aarav	ஆரவ்
+D	abdul	அப்துல்
+D	abhinav	அபினவ்
+D	abhishek	அபிஷேக்
+D	abraham	அப்ராஹம்
+D	adeel	அடீல்
+D	aditi	அதிதி
+D	aditya	ஆதித்யா
+D	ahmed	அஹ்மத்
+D	aisha	ஆயிஷா
+D	aishwarya	ஐஸ்வர்யா
+D	ajay	அஜய்
+D	akash	அகாஷ்
+D	akhtar	அக்தார்
+D	akshay	அக்ஷய்
+D	ali	அலி
+D	alia	அலியா
+D	alka	அல்கா
+D	alok	அலோக்
+D	aman	அமன்
+D	amaya	அமயா
+D	amira	அமிரா
+D	amit	அமித்
+D	amitabh	அமிதாப்
+D	amrit	அம்ரித்
+D	amrita	அமிர்தா
+D	anand	ஆனந்த்
+D	ananya	அனன்யா
+D	anaya	அனயா
+D	anika	அனிகா
+D	anil	அனில்
+D	anjali	அஞ்சலி
+D	ankit	அங்கித்
+D	anmol	அன்மோல்
+D	anuj	அனுஜ்
+D	anup	அனுப்
+D	anushka	அனுஷ்கா
+D	anwar	அன்வார்
+D	aparna	அபர்ணா
+D	arjun	அர்ஜுன்
+D	arnav	அர்ணவ்
+D	arvind	அர்விந்த்
+D	arya	ஆர்யா
+D	aryan	ஆர்யன்
+D	asha	ஆஷா
+D	ashish	ஆஷிஷ்
+D	ashok	அஷோக்
+D	ashwin	அஸ்வின்
+D	asif	ஆசிஃப்
+D	asma	அஸ்மா
+D	avani	அவனி
+D	ayaan	அயான்
+D	babar	பாபர்
+D	babu	பாபு
+D	bajaj	பஜாஜ்
+D	bajwa	பஜ்வா
+D	baljeet	பல்ஜீத்
+D	bansi	பான்சி
+D	basim	பசிம்
+D	bedi	பெடி
+D	beg	பெக்
+D	begum	பேகும்
+D	bhandari	பண்டாரி
+D	bharat	பாரத்
+D	bhat	பாத்
+D	bhatia	பாட்டியா
+D	bhattacharya	பட்டாச்சார்யா
+D	bhatti	பட்டி
+D	bhavik	பாவிக்
+D	bhavna	பவ்னா
+D	bhavya	பாவ்யா
+D	bhosle	போஸ்லே
+D	bhushan	பூஷண்
+D	bhuvana	புவனா
+D	bikram	பிக்ரம்
+D	bilal	பிலால்
+D	bina	பினா
+D	bindu	பிந்து
+D	chaitanya	சைத்தன்யா
+D	chandni	சந்தினி
+D	chandra	சந்திரா
+D	charan	சரண்
+D	chaudhry	சாத்ரி
+D	chauhan	சோஹான்
+D	chetan	சேதன்
+D	chinmay	சின்மய்
+D	choudhary	சவுதரி
+D	chugh	சுக்
+D	dalbir	தல்பீர்
+D	darsh	தர்ஷ்
+D	darshan	தர்ஷன்
+D	daya	தயா
+D	deepa	தீபா
+D	deepak	தீபக்
+D	desai	தேசை
+D	dev	தேவ்
+D	devansh	தேவான்ஷ்
+D	dharmendra	தர்மேந்திர
+D	dhillon	தில்லோன்
+D	dhruv	த்ருவ்
+D	dimple	டிம்பிள்
+D	dinesh	தினேஷ்
+D	divya	திவ்யா
+D	dsouza	டிசூசா
+D	dutta	டட்டா
+D	ekansh	ஏகான்ஷ்
+D	ekta	எக்டா
+D	esha	ஏஷா
+D	eshan	எஷான்
+D	eshita	எஷிதா
+D	eshwar	எஸ்வர்
+D	faisal	பைசல்
+D	farah	பரா
+D	farhan	பர்ஹான்
+D	farida	பரிதா
+D	farooq	பாரூக்
+D	farooqi	பாரூக்கி
+D	fatima	பத்திமா
+D	fernandes	பெர்னாண்டஸ்
+D	feroz	பிரோஸ்
+D	gagandeep	ககன்தீப்
+D	gaurav	கௌரவ்
+D	gaurika	கௌரிகா
+D	george	ஜார்ஜ்
+D	ghosh	கோஷ்
+D	gill	கில்
+D	gita	கிதா
+D	gopi	கோபி
+D	goyal	கோயல்
+D	grewal	கிரூவால்
+D	gul	குல்
+D	gulzar	குல்சார்
+D	gupta	குப்தா
+D	gurpreet	குர்பிரீத்
+D	harini	ஹரிணி
+D	harjit	ஹர்ஜித்
+D	harleen	ஹார்லீன்
+D	harpreet	ஹர்பிரீத்
+D	harsh	ஹர்ஷ்
+D	harsha	ஹர்ஷா
+D	harsimran	ஹர்சிம்ரன்
+D	haseeb	ஹசீப்
+D	hassan	ஹசன்
+D	heena	ஹீனா
+D	himesh	ஹிமேஷ்
+D	hina	ஹினா
+D	hiren	ஹிரேன்
+D	huma	ஹுமா
+D	hussain	ஹுசைன்
+D	hussein	ஹுசீன்
+D	ibrahim	இப்ராஹிம்
+D	imran	இம்ரான்
+D	indira	இந்திரா
+D	iqbal	இக்பால்
+D	iqra	இக்ரா
+D	isha	இஷா
+D	ishan	இஷான்
+D	iyer	ஐயர்
+D	jacob	ஜேக்கப்
+D	jagruti	ஜாக்ருதி
+D	jai	ஜெய்
+D	jalila	ஜலிலா
+D	jamil	ஜமில்
+D	jashan	ஜஷன்
+D	jasleen	ஜஸ்லீன்
+D	jaspreet	ஜஸ்பிரீத்
+D	jatin	ஜாத்தின்
+D	jay	ஜே
+D	jaya	ஜெயா
+D	jignesh	ஜிக்னேஷ்
+D	jitesh	ஜிதேஷ்
+D	joshi	ஜோஷி
+D	junaid	ஜுனைத்
+D	jyoti	ஜோதி
+D	kajal	கஜல்
+D	kalyan	கல்யாண்
+D	kalyani	கல்யாணி
+D	kapoor	கபூர்
+D	karan	கரன்
+D	karthik	கார்த்திக்
+D	kaur	கார்
+D	kaveri	கவேரி
+D	kavita	கவிதா
+D	keerthi	கீர்த்தி
+D	keshav	கேஷவ்
+D	khalid	காலித்
+D	khan	கான்
+D	khandekar	காண்டேகர்
+D	khatri	கத்ரி
+D	kiran	கிரான்
+D	kishore	கிஷோர்
+D	kumar	குமார்
+D	kunal	குணல்
+D	laila	லைலா
+D	lakhani	லகானி
+D	lakshmi	லக்ஷ்மி
+D	lata	லாட்டா
+D	laxman	லக்ஸ்மேன்
+D	layla	லேலா
+D	leena	லீனா
+D	lila	லிலா
+D	lobo	லோபோ
+D	lokesh	லோகேஷ்
+D	lone	லோன்
+D	luthra	லுத்ரா
+D	madhav	மாதவ்
+D	madhuri	மதுரி
+D	mahesh	மகேஷ்
+D	mahira	மாஹிரா
+D	malhotra	மல்ஹோத்ரா
+D	mandal	மண்டல்
+D	manish	மனிஷ்
+D	manjit	மன்ஜித்
+D	manju	மஞ்சு
+D	manoj	மனோஜ்
+D	manpreet	மன்பிரீத்
+D	mansi	மன்சி
+D	mariam	மரியம்
+D	mathew	மேத்துவ்
+D	meera	மீரா
+D	mehta	மெஹ்தா
+D	mehul	மெஹுல்
+D	menon	மெனோன்
+D	mihir	மிஹிர்
+D	mir	மிர்
+D	mishra	மிஷ்ரா
+D	mohit	மோஹித்
+D	mujahid	முஜாஹித்
+D	nabeel	நபீல்
+D	nadia	நாடியா
+D	nadir	நாதிர்
+D	naeem	நாயிம்
+D	naina	நைனா
+D	nair	நைர்
+D	naman	நமன்
+D	nambiar	நம்பியார்
+D	nandita	நந்திதா
+D	navdeep	நவதீப்
+D	neha	நேஹா
+D	nidhi	நிதி
+D	nikhil	நிக்கில்
+D	nisar	நிசார்
+D	nisha	நிஷா
+D	nitin	நித்தின்
+D	nivedita	நிவேதிதா
+D	noman	நோமன்
+D	noor	நூர்
+D	ojas	ஒஜாஸ்
+D	omar	ஒமர்
+D	oorja	ஊர்ஜா
+D	pandey	பாண்டே
+D	pankaj	பங்கஜ்
+D	parth	பார்த்
+D	parveen	பர்வீன்
+D	parvinder	பரவிந்தர்
+D	patel	பேட்டல்
+D	pereira	பெரேரா
+D	pillai	பிள்ளை
+D	pooja	பூஜா
+D	pradeep	பிரதீப்
+D	prakash	பிரகாஷ்
+D	pranav	பிரணவ்
+D	prasad	பிரசாத்
+D	praveen	பிரவீன்
+D	priya	பிரியா
+D	puri	புரி
+D	qureshi	குரேஷி
+D	radhika	ராதிகா
+D	raghav	ராகவ்
+D	rahim	ரஹிம்
+D	rahul	ராஹுல்
+D	raj	ராஜ்
+D	rajesh	ராஜேஷ்
+D	rakesh	ராகேஷ்
+D	ramesh	ரமேஷ்
+D	rania	ரானியா
+D	ranjit	ரஞ்சித்
+D	rao	ராவ்
+D	rathi	ரதி
+D	ravi	ரவி
+D	raza	ராசா
+D	reddy	ரெட்டி
+D	reena	ரீனா
+D	rehan	ரெஹான்
+D	rhea	ரியா
+D	ritika	ரிதிகா
+D	ritu	ரித்து
+D	riya	ரியா
+D	rohan	ரோஹன்
+D	rohit	ரோஹித்
+D	ruchi	ருச்சி
+D	rukhsana	ருக்சானா
+D	saad	சாட்
+D	sagar	சாகர்
+D	saif	சைஃப்
+D	saima	சைமா
+D	salma	சல்மா
+D	sameer	சமீர்
+D	samir	சமீர்
+D	sana	சனா
+D	sandeep	சந்தீப்
+D	sangeeta	சங்கீதா
+D	sanjana	சஞ்சனா
+D	sanjay	சஞ்சய்
+D	sanya	சன்யா
+D	sapna	சப்னா
+D	sarita	சரிதா
+D	satish	சதீஷ்
+D	saurabh	சௌரப்
+D	sengupta	செங்குப்தா
+D	sethi	சேதி
+D	shaan	ஷான்
+D	shah	ஷா
+D	shahid	ஷாஹித்
+D	shailesh	ஷைலேஷ்
+D	shalini	ஷாலினி
+D	shankar	ஷங்கர்
+D	shantanu	ஷாந்தனு
+D	sharma	ஷர்மா
+D	shashi	ஷாஷி
+D	sheikh	ஷேக்
+D	shiv	ஷிவ்
+D	shreya	ஸ்ரேயா
+D	shruti	ஸ்ருதி
+D	shyam	ஷியாம்
+D	siddharth	சித்தார்த்
+D	sidhu	சிது
+D	simran	சிம்ரன்
+D	singh	சிங்
+D	sinha	சின்ஹா
+D	sneha	ஸ்நேஹா
+D	sobia	சோபியா
+D	sohail	சோஹைல்
+D	sonam	சோனம்
+D	sood	சூட்
+D	srinivasan	ஸ்ரீநிவாசன்
+D	sukhdev	சுக்தேவ்
+D	suman	சுமன்
+D	sunil	சுனில்
+D	sunita	சுனிதா
+D	suraj	சுராஜ்
+D	sushil	சுஷில்
+D	swati	ஸ்வாதி
+D	tania	தானியா
+D	tanisha	தனிஷா
+D	tanu	தனு
+D	tanvi	தன்வி
+D	tanya	தான்யா
+D	tara	தாரா
+D	tariq	தாரிக்
+D	tarun	தருண்
+D	tejas	தேஜஸ்
+D	tejinder	தேஜிந்தர்
+D	thakkar	தக்கர்
+D	thomas	தோமஸ்
+D	tripathi	திரிபதி
+D	tushar	துஷார்
+D	uday	உடை
+D	udit	உதித்
+D	ujjwal	உஜ்ஜ்வால்
+D	usha	உஷா
+D	vaibhav	வைபவ்
+D	vaishnavi	வைஷ்ணவி
+D	vanya	வன்யா
+D	varun	வருண்
+D	verma	வெர்மா
+D	vijay	விஜய்
+D	vikas	விகாஸ்
+D	vinay	வினய்
+D	vinod	வினோத்
+D	vinu	வினு
+D	vishal	விஷால்
+D	vohra	வோரா
+D	walia	வாலியா
+D	yash	யாஷ்
+D	yashika	யாஷிகா
+D	yasmin	யாஸ்மின்
+D	yogesh	யோகேஷ்
+D	yusuf	யூசுஃப்
+D	yuvika	யுவிகா
+D	yuvraj	யுவ்ராஜ்
+D	zafar	ஸஃபர்
+D	zain	ஜெயின்
+D	zainab	ஜெய்னாப்
+D	zaman	ஜமான்
+D	zara	சாரா
+D	zeel	ஜீல்
+D	zeenat	ஜீனத்
+D	zeeshan	ஜீஷன்
+D	zoya	ஜோயா
