@@ -1,10 +1,13 @@
 //! `smriti`: Smriti as one local program (docs/SPEC-DEPLOY.md 1). The tools are `smriti-mcp`'s, the same code the
 //! Cloudflare object runs; this file is the SQLite file, the two transports and the sign-in.
+mod hookcfg;
 mod models;
 use models::{HttpChat, HttpEmbed, Role};
 use smriti_memory::native::Native;
 use sha2::{Digest, Sha256};
-use smriti_mcp::{Env, Models, Scopes, handle};
+use smriti_mcp::authz::Access;
+use smriti_mcp::hooks::Chain;
+use smriti_mcp::{Env, Models, Scopes, handle, handle_hooked};
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -12,13 +15,14 @@ use std::time::Instant;
 
 const MAX_BODY: u64 = 256 * 1024;
 const USAGE: &str = "smriti: your own memory store, one local program\n\n\
-usage:\n  smriti serve  [--db FILE] [--addr 127.0.0.1:8787] [--allow-remote] [--ollama]   MCP over HTTP at /mcp (bearer token); --ollama: models from a local Ollama\n  \
-smriti stdio  [--db FILE]                                            MCP over stdin/stdout (no token)\n  \
+usage:\n  smriti serve  [--db FILE] [--addr 127.0.0.1:8787] [--allow-remote] [--ollama] [--hooks FILE]   MCP over HTTP at /mcp (bearer token); --ollama: models from a local Ollama\n  \
+smriti stdio  [--db FILE] [--hooks FILE]                            MCP over stdin/stdout (no token)\n  \
 smriti export [--db FILE]                                            every note as JSON lines on stdout\n  \
 smriti import FILE [--db FILE] [--chat NAME] [--day-first|--month-first]   add a WhatsApp .txt export or a `smriti export` .jsonl file; repeating it adds nothing\n  \
 smriti erase  [--db FILE] --yes                                      destroy the whole store\n  \
 smriti reembed [--db FILE]                                          embed every note again (after changing the embedding model)\n  \
 smriti token  [--db FILE]                                            print the token file's path\n\n\
+hooks: a JSON list of built-ins (redact, audit, notify:URL) and remote hooks, from --hooks FILE or $SMRITI_HOOKS (docs/HOOKS.md)\n\n\
 The file defaults to $SMRITI_DB, else ~/.smriti/smriti.db. The token is $SMRITI_TOKEN, else the file <db>.token.\n\n\
 models (environment; each role is an OpenAI-compatible endpoint, URL `ollama` for a local Ollama):\n  \
 SMRITI_EMBED_URL / _MODEL / _KEY   search vectors; unset: keyword search only\n  \
@@ -263,7 +267,20 @@ fn respond(stream: &mut std::net::TcpStream, status: u16, body: &str, extra: &st
     stream.write_all(out.as_bytes())
 }
 
-fn serve_connection(mut stream: std::net::TcpStream, db: &Mutex<Native>, setup: &Setup, jobs: &Jobs, token: &str, allow_remote: bool) -> std::io::Result<()> {
+/// One message through the hook list (a fresh set of hooks per request), or straight through `handle` when there is none.
+fn run_message(db: &mut Native, setup: &Setup, specs: &[hookcfg::Spec], text: &str) -> ((Option<String>, smriti_mcp::After), f64) {
+    if specs.is_empty() {
+        return setup.with(|m| handle(db, &Host, Scopes::ALL, text, m));
+    }
+    let mut boxed = hookcfg::instantiate(specs);
+    let mut chain = Chain::new("local");
+    for h in boxed.iter_mut() {
+        chain.push(&mut **h);
+    }
+    setup.with(|m| handle_hooked(db, &Host, &mut Access::open(Scopes::ALL), &mut chain, text, m))
+}
+
+fn serve_connection(mut stream: std::net::TcpStream, db: &Mutex<Native>, setup: &Setup, jobs: &Jobs, token: &str, allow_remote: bool, specs: &[hookcfg::Spec]) -> std::io::Result<()> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(std::time::Duration::from_secs(120)))?;
     let mut pending = Vec::new();
@@ -311,7 +328,7 @@ fn serve_connection(mut stream: std::net::TcpStream, db: &Mutex<Native>, setup: 
                 Err(_) => (400, "{\"error\":\"not text\"}".into()),
                 Ok(text) => {
                     let mut db = db.lock().unwrap_or_else(|p| p.into_inner());
-                    let ((reply, after), embed_ms) = setup.with(|m| handle(&mut *db, &Host, Scopes::ALL, text, m));
+                    let ((reply, after), embed_ms) = run_message(&mut db, setup, specs, text);
                     embed_spent = embed_ms;
                     if after.brain {
                         jobs.kick_brain();
@@ -471,7 +488,7 @@ fn background(db: &Mutex<Native>, setup: &Setup, jobs: &Jobs) {
     }
 }
 
-fn serve(db_path: PathBuf, addr: String, allow_remote: bool) {
+fn serve(db_path: PathBuf, addr: String, allow_remote: bool, specs: Arc<Vec<hookcfg::Spec>>) {
     let host: std::net::SocketAddr = addr.parse().unwrap_or_else(|_| fail("--addr must be like 127.0.0.1:8787"));
     if !host.ip().is_loopback() && !allow_remote {
         fail("that address is not loopback; add --allow-remote only if you mean to expose your memory to the network");
@@ -504,17 +521,20 @@ fn serve(db_path: PathBuf, addr: String, allow_remote: bool) {
     if !host.ip().is_loopback() {
         eprintln!("smriti: WARNING: reachable from the network over plain HTTP; put TLS in front");
     }
+    if !specs.is_empty() {
+        eprintln!("smriti: {} hook(s) on, in list order", specs.len());
+    }
     eprintln!("smriti: bearer token in {} (or $SMRITI_TOKEN)", token_path(&db_path).display());
     eprintln!("smriti: claude mcp add --transport http smriti http://{addr}/mcp --header \"Authorization: Bearer $(cat {})\"", token_path(&db_path).display());
     for stream in listener.incoming().flatten() {
-        let (db, token, setup, jobs) = (db.clone(), token.clone(), setup.clone(), jobs.clone());
+        let (db, token, setup, jobs, specs) = (db.clone(), token.clone(), setup.clone(), jobs.clone(), specs.clone());
         std::thread::spawn(move || {
-            let _ = serve_connection(stream, &db, &setup, &jobs, &token, allow_remote);
+            let _ = serve_connection(stream, &db, &setup, &jobs, &token, allow_remote, &specs);
         });
     }
 }
 
-fn stdio(db_path: PathBuf) {
+fn stdio(db_path: PathBuf, specs: Vec<hookcfg::Spec>) {
     let setup = Setup::from_env();
     let mut db = open(&db_path);
     let stdin = std::io::stdin();
@@ -524,7 +544,7 @@ fn stdio(db_path: PathBuf) {
         if line.trim().is_empty() {
             continue;
         }
-        let ((reply, after), _) = setup.with(|m| handle(&mut db, &Host, Scopes::ALL, &line, m));
+        let ((reply, after), _) = run_message(&mut db, &setup, &specs, &line);
         if after.erased {
             after_erase(&mut db);
         }
@@ -562,6 +582,7 @@ fn main() {
     let mut addr = "127.0.0.1:8787".to_string();
     let (mut remote, mut yes) = (false, false);
     let (mut file, mut chat_me, mut order) = (None::<PathBuf>, String::new(), None);
+    let mut hooks_file = None::<PathBuf>;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -569,6 +590,7 @@ fn main() {
             "--addr" => addr = it.next().unwrap_or_else(|| fail("--addr needs host:port")),
             "--allow-remote" => remote = true,
             "--yes" => yes = true,
+            "--hooks" => hooks_file = Some(PathBuf::from(it.next().unwrap_or_else(|| fail("--hooks needs a file")))),
             "--chat" => chat_me = it.next().unwrap_or_else(|| fail("--chat needs the name you go by in the chat")),
             "--day-first" => order = Some(smriti_mcp::import::DateOrder::Dmy),
             "--month-first" => order = Some(smriti_mcp::import::DateOrder::Mdy),
@@ -585,9 +607,10 @@ fn main() {
             _ => fail(&format!("unknown argument {a}\n\n{USAGE}")),
         }
     }
+    let specs = if matches!(command.as_str(), "serve" | "stdio") { hookcfg::load(hooks_file.as_deref()).unwrap_or_else(|e| fail(&e)) } else { Vec::new() };
     match command.as_str() {
-        "serve" => serve(db, addr, remote),
-        "stdio" => stdio(db),
+        "serve" => serve(db, addr, remote, Arc::new(specs)),
+        "stdio" => stdio(db, specs),
         "export" => export(db),
         "import" => {
             let file = file.unwrap_or_else(|| fail("import needs a file: smriti import FILE"));

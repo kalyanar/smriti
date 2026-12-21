@@ -1,0 +1,34 @@
+# Smriti design notes
+
+How Smriti is put together, where it matters for people who extend it.
+
+## Hooks: where they sit and why a remote one cannot be in the transaction
+
+Every tool call is one pass through `handle_hooked`:
+
+```
+JSON-RPC message -> plan (which calls, which targets) -> for each call:
+  before (hooks in order: allow | deny | change args, narrow scope)
+  -> the tool runs -> in_txn (hooks in order, inside the write's transaction, before commit)
+  -> commit -> after (hooks in order, on the notes read) -> done (effect | no_effect) / error
+```
+
+- **One list, one path.** The authorizer port is a hook (`authorizer(a)`), so authorizing, rewriting, filtering, charging, auditing and
+  notifying share one ordering and one failure rule instead of one slot each. The authorizer, if any, goes first.
+- **Narrowing only.** `after` can drop notes or redact text and nothing else; what a hook adds or moves to another kind or subject is
+  discarded, and `before` may not change a call's targets or widen its scope. A hook can therefore only make a call safer, never
+  reach further than the caller could.
+- **Closed by default.** A hook that cannot answer refuses the call (`in_txn`: rolls it back) unless its entry says `open`.
+- **`done` is a reaction.** It runs after the result is decided and returns nothing, so a hook that charged in `before` can release
+  the charge but cannot change the reply. The first deny sends `done(no_effect)` to every hook that had already allowed.
+- **Why a remote hook has no `in_txn`.** The transaction lives inside the store: SQLite natively, the Durable Object's storage on
+  Cloudflare, where the wasm is synchronous and cannot wait for a network reply. A call out from inside would hold the write open on a
+  service Smriti cannot time out or roll back for, and a remote service cannot commit with the write in any case. So on Cloudflare the
+  host asks the remote hooks first (`hook_plan` lists the calls, running nothing), runs the wasm with the answers, and tells the hooks
+  afterwards. Anything that must commit with the write runs in process.
+- **The cost of that choice.** Plan-then-run means a hook never sees a call's result (only `/after` sees notes that were read), a
+  message that reads what it writes in the same batch is refused when hooks are remote, and a rewritten call is stored without a
+  vector until the object's backfill embeds the new text. The laptop server has none of these limits for its built-in hooks.
+- **Cost when unused.** With an empty list no hook code runs and a call takes the path it took before hooks existed.
+
+Reference: HOOKS.md. Examples: EXAMPLES.md.

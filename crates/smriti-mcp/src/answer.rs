@@ -3,7 +3,9 @@
 //! that names no note, names one that does not exist, or states a number the named notes do not contain. When nothing
 //! supports an answer the result says "not recorded", never a guess. The notes are data: the prompt says so, and the
 //! reply is parsed as data, never executed.
+use crate::authz::Target;
 use crate::{Models, find};
+use smriti_memory::store::{self, Scope};
 use smriti_memory::{Db, MemoryError};
 use serde_json::{Value, json};
 
@@ -98,12 +100,20 @@ pub fn time_window(question: &str, today: i64) -> Option<(i64, i64)> {
 
 /// Retrieval and the prompt. No model call.
 pub fn prepare(db: &mut dyn Db, models: &mut Models, question: &str, now_ms: i64) -> Result<Prepared, MemoryError> {
+    prepare_with(db, models, question, now_ms, None, None)
+}
+
+/// [`prepare`] with a limit: only notes inside `scope` are searched or read, and each note must pass `filter` (called with the note's
+/// kind, subject and key) before it is offered. When either is given, what the brain compiled from the notes (profile pages and open
+/// disagreements) is left out, because it carries no subject to check.
+pub fn prepare_with(db: &mut dyn Db, models: &mut Models, question: &str, now_ms: i64, scope: Option<&Scope>, mut filter: Option<&mut dyn FnMut(&Target) -> bool>) -> Result<Prepared, MemoryError> {
+    let restricted = scope.is_some() || filter.is_some();
     let cfg = crate::config(models);
     let (asked_q, given_day) = split_today(question);
     let today = given_day.unwrap_or_else(|| day(now_ms));
     let question = if asked_q.trim().is_empty() { question } else { asked_q };
     let agg = is_aggregation(question);
-    let found = find(db, models, &cfg, question, if agg { AGG_NOTES } else { NOTES })?;
+    let found = find(db, models, &cfg, question, if agg { AGG_NOTES } else { NOTES }, scope)?;
     let window = dates(&today).first().and_then(|d| time_window(question, *d));
     let long = agg || window.is_some();
     let budget = if agg { AGG_BUDGET_CHARS } else if window.is_some() { 20_000 } else { BUDGET_CHARS };
@@ -111,8 +121,10 @@ pub fn prepare(db: &mut dyn Db, models: &mut Models, question: &str, now_ms: i64
     // window after the first few, so a topic-less "what did I do two weeks ago" has its notes and the budget cannot starve them.
     let mut cands: Vec<(String, i64, String)> = found.hits.iter().map(|h| (h.key.clone(), h.valid_from_ms, h.body.clone())).collect();
     if let Some((lo, hi)) = window {
-        let rows = db.query("SELECT i.key, i.valid_from_ms, i.body FROM smriti_mem_event e JOIN smriti_mem_item i ON i.key = e.note WHERE e.at_ms >= ? AND e.at_ms < ? AND i.state = 0 ORDER BY (e.direction = 'out') DESC, e.at_ms LIMIT 80",
-            &[(lo * smriti_memory::time::DAY_MS).into(), (hi * smriti_memory::time::DAY_MS).into()])?;
+        let (limit, mut params) = scope.map_or_else(Default::default, Scope::clause);
+        params.insert(0, (lo * smriti_memory::time::DAY_MS).into());
+        params.insert(1, (hi * smriti_memory::time::DAY_MS).into());
+        let rows = db.query(&format!("SELECT i.key, i.valid_from_ms, i.body FROM smriti_mem_event e JOIN smriti_mem_item i ON i.key = e.note WHERE e.at_ms >= ? AND e.at_ms < ? AND i.state = 0{limit} ORDER BY (e.direction = 'out') DESC, e.at_ms LIMIT 80"), &params)?;
         // Of what the person wrote in the window, the notes that share the most words with the question come first (stems cut to five letters).
         let stem = |w: &str| -> String { w.chars().take(5).collect() };
         let asked: Vec<String> = question.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() >= 4 && !["what", "when", "have", "that", "this", "with", "ago", "last", "week", "weeks", "days", "month", "months", "yesterday"].contains(w)).map(stem).collect();
@@ -127,6 +139,18 @@ pub fn prepare(db: &mut dyn Db, models: &mut Models, question: &str, now_ms: i64
         for (_, k, f, b) in scored.into_iter().take(14) {
             if cands.iter().all(|c| c.0 != k) { cands.insert(at, (k, f, b)); at += 1 }
         }
+    }
+    // Each candidate passes the per-result filter before it is used, whatever way it was found.
+    if let Some(f) = filter.as_mut() {
+        let mut kept = Vec::with_capacity(cands.len());
+        for c in cands {
+            let ok = match store::get(db, &c.0)? {
+                Some(i) => f(&Target { kind: &i.kind, subject: if i.subject.is_empty() { crate::authz::OWN_SUBJECT } else { &i.subject }, id: &i.key }),
+                None => false,
+            };
+            if ok { kept.push(c) }
+        }
+        cands = kept;
     }
     let mut notes: Vec<(String, String)> = Vec::new();
     let mut used = 0;
@@ -158,7 +182,7 @@ pub fn prepare(db: &mut dyn Db, models: &mut Models, question: &str, now_ms: i64
     notes.extend(chosen.into_iter().map(|(_, k, t)| (k, t)));
     // A person's profile page is their compiled truth (current facts with cites, what no longer holds, open disagreements, the latest
     // message): when the question names the person, it comes first, cited like a note.
-    if models.brain {
+    if models.brain && !restricted {
         let words = |t: &str| -> String { format!(" {} ", t.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")) };
         let asked = words(question);
         let mut pages: Vec<(String, String)> = Vec::new();

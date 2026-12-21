@@ -243,3 +243,98 @@ imported notes from notes.jsonl: 9 found, 0 added, 9 skipped
 
 Notes keep their keys and times. A note the export marks as replaced (an older version) is skipped; the live version comes back.
 The brain's pages and facts are rebuilt from the notes by the next run with a model.
+
+## 7. Hooks
+
+Hooks are listeners that every call passes through; the reference is [HOOKS.md](HOOKS.md). A real run of these with its log is in
+[examples/hooks/sample-run.md](../examples/hooks/sample-run.md).
+
+### A logging hook (any host)
+
+`examples/hooks/log-hook.mjs` is a 40-line Node server for `/before`, `/after`, `/done` and `/error`. It writes one JSON line per call,
+masks e-mail addresses in what is stored, and refuses `memory_forget`.
+
+```sh
+node examples/hooks/log-hook.mjs 8797 &
+echo '[{"id":"log","url":"http://127.0.0.1:8797"}]' > hooks.json
+smriti serve --db demo.db --hooks hooks.json
+node examples/hooks/scenario.mjs http://127.0.0.1:8787/mcp "$(cat demo.db.token)"
+```
+```
+{"hook":"log","stage":"before","op":"memory_remember","verdict":"allow","masked":true,...}
+{"hook":"log","stage":"done","op":"memory_remember","outcome":"effect"}
+{"hook":"log","stage":"before","op":"memory_forget","verdict":"deny"}
+```
+
+On Cloudflare the same hook is `SMRITI_HOOKS='[{"id":"log","kind":"hook","url":"https://your-hook.example"}]'` (a Worker variable;
+add the secret `SMRITI_HOOK_TOKEN_LOG` if the hook wants a bearer token).
+
+### Redaction
+
+Built in: put `"redact"` in the list. A note stored as `Meera is at meera.k@example.com, +1 415 555 0134` is kept as
+`Meera is at [email], [phone]`; the original never reaches the store. In Rust:
+
+```rust
+let mut chain = Chain::new("me");
+chain.push(&mut RedactWrites);
+let (reply, after) = handle_hooked(&mut db, &env, &mut Access::open(Scopes::ALL), &mut chain, body, &mut models);
+```
+
+### A webhook when a note is remembered
+
+Built in: `"notify:https://hooks.example/events"`. After each `memory_remember` that took effect, Smriti POSTs
+`{"event":"notes_remembered","request_id":...,"principal":...,"notes":[{"kind":"note","subject":"meera"}]}` (never the text). A failed
+post is ignored. In Rust: `NotifyOnRemember::new(url, |url, event| my_post(url, event))`.
+
+### An audit row (Rust, in process)
+
+`AuditRows` writes one row in the write's own transaction, so a refused or rolled-back write leaves none:
+
+```rust
+chain.push(&mut AuditRows);
+// afterwards: SELECT request_id, op, principal, targets FROM smr_hook_audit;
+```
+
+Your own version is a hook with `in_txn`:
+
+```rust
+struct Count;
+impl Hook for Count {
+    fn ops(&self) -> OpSet { OpSet::only(&["writes"]) }
+    fn in_txn(&mut self, _cx: &Ctx, op: &Op, db: &mut dyn Db) -> Result<(), String> {
+        db.exec("CREATE TABLE IF NOT EXISTS my_counts(op TEXT)", &[]).map_err(|e| e.to_string())?;
+        db.exec("INSERT INTO my_counts VALUES(?)", &[Sql::Text(op.name.clone())]).map_err(|e| e.to_string())?;
+        Ok(())      // an Err here rolls the write back
+    }
+}
+```
+
+### Write an authorizer
+
+An authorizer decides who may see or change which notes. In Rust:
+
+```rust
+struct OnlyAna;
+impl Authorizer for OnlyAna {
+    fn scope(&mut self, _principal: &str) -> Result<Scope, String> { Ok(Scope { subjects: Some(vec!["ana".into()]), kinds: None }) }
+    fn check(&mut self, _id: &str, _action: &str, t: &Target) -> Decision {
+        if t.kind == "secret" { Decision::Deny("secrets are not for this client".into()) } else { Decision::Allow }
+    }
+    fn settle(&mut self, _id: &str, _outcome: Outcome) {}
+    fn allow_result(&mut self, _id: &str, _action: &str, _t: &Target) -> bool { true }
+}
+chain.push(&mut authorizer(OnlyAna));
+```
+
+Over HTTP (any language), run `examples/hooks/authorizer.mjs` and list it with `"kind": "authorizer"`:
+
+```sh
+node examples/hooks/authorizer.mjs 8799 &
+echo '[{"id":"authz","kind":"authorizer","url":"http://127.0.0.1:8799"}]' > hooks.json
+smriti serve --db demo.db --hooks hooks.json
+```
+```
+memory_remember {"text":"Ana likes tea","subject":"ana"}            -> stored
+memory_remember {"text":"Bo likes jam","subject":"bo"}              -> Not allowed: this connection may not write a note of kind note for bo
+memory_remember {"text":"x","subject":"ana","kind":"secret"}        -> Not allowed: secrets are not for this client
+```

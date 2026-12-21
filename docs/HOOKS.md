@@ -1,0 +1,183 @@
+# Hooks
+
+Smriti keeps an ordered list of hooks. A hook is one object with optional methods (each has a no-op default). Every operation
+(`memory_remember`, `_update`, `_forget`, `_search`, `_item`, `_answer`, `_export` and the rest) goes through the list, so one
+value can authorize, rewrite, filter, charge, audit and notify. The old [authorizer port](AUTHORIZER.md) is one kind of hook
+(`hooks::authorizer`) and keeps working unchanged.
+
+With an empty list nothing here runs and every tool behaves exactly as before.
+
+## The trait
+
+```rust
+pub trait Hook {
+    fn ops(&self) -> OpSet { OpSet::ALL }                 // which operations it hears; OpSet::only(&["remember", "writes"])
+    fn failure(&self) -> FailPolicy { FailPolicy::Closed }// Closed | Open: what it means when the hook cannot answer
+    fn before(&mut self, cx: &mut Ctx, op: &mut Op) -> Verdict { Verdict::Allow }   // Allow | Deny(reason) | Fail(why)
+    fn in_txn(&mut self, cx: &Ctx, op: &Op, db: &mut dyn Db) -> Result<(), String> { Ok(()) }
+    fn after(&mut self, cx: &Ctx, out: &mut Output) {}    // remove notes or redact text, nothing else
+    fn done(&mut self, cx: &Ctx, outcome: Outcome) {}     // Effect | NoEffect; cannot change the reply
+    fn error(&mut self, cx: &Ctx, err: &str) {}           // the call failed after this hook allowed it
+}
+pub struct Ctx { pub request_id: String, pub principal: String, pub seq: usize, pub scratch: serde_json::Value }
+pub struct Op { pub name: String, pub args: Value, pub targets: Vec<OwnedTarget>, pub scope: Option<Scope> }
+pub struct Output { pub op: String, pub notes: Vec<OutNote> }          // OutNote { key, kind, subject, text }
+```
+
+`cx` is per request: the same `request_id` reaches every stage of one call, and `cx.scratch` is the hook's own slot for that
+request (it starts `null`; write it in `before`, read it in `in_txn`, `after` and `done`). A hook is `&mut self`, so it can also keep
+state of its own.
+
+Host entry points:
+
+```rust
+let mut chain = Chain::new("principal");        // who the connection is
+chain.push(&mut redact).push(&mut audit);       // list order is call order
+let (reply, after) = smriti_mcp::handle_hooked(&mut db, &env, &mut Access::open(scopes), &mut chain, body, &mut models);
+```
+
+`handle_with` (an `Access` with an authorizer) is `handle_hooked` with an empty chain; the authorizer runs first, as a hook.
+
+## One call, stage by stage
+
+1. **`before`**, in list order. Each hook sees the earlier hooks' changes. It may allow, deny, change `op.args` (the text to store, a
+   query) and narrow `op.scope`. The first deny stops the chain, and every hook that had already allowed gets `done(NoEffect)`
+   (the denier does not), so nobody stays charged for a refused call. A deny reaches the caller as `Not allowed: <reason>`.
+   A hook may not change what the call is about (`op.targets`: which kind and subject of note) or the `scope` argument the caller
+   sent, and a scope can only narrow. Doing so refuses the call.
+   Changed arguments are read again by the tool, so every check of the tool (length, subject syntax) still applies.
+   Argument changes are honoured for `memory_remember`, `_update`, `_search` and `_answer`; for the others they are read but do not
+   retarget anything.
+2. **`in_txn`**, for a write, inside the write's own storage transaction, after the write and before commit. Every hook runs. An `Err`
+   from a fail-closed hook rolls the whole write back (the note and every row any hook wrote) and the call fails with that reason.
+   From a fail-open hook the error is ignored. `memory_erase` is not run in a transaction and has no `in_txn`.
+3. **`after`**, in list order, on what `memory_search`, `memory_item` and `memory_export` return, and on the notes `memory_answer` would
+   offer the model (there `text` is empty: a note is judged before its text is used). A hook can only remove notes or change their
+   `text`. After each hook, anything it added, or moved to another kind or subject, is dropped: the result is always a subset.
+4. **`done`**, when the call is over, with `Effect` or `NoEffect`. It reacts (send a webhook, release a charge); it returns nothing.
+5. **`error`**, when the call failed after the hook allowed it, then `done(NoEffect)`.
+
+A call that cannot run (a bad argument, a missing note) fails with its own error before any hook is asked. `NoEffect` never reaches
+a hook that did not allow the call.
+
+## Failure policy
+
+`failure()` says what it means when a hook cannot answer. A hook says so by returning `Verdict::Fail(why)` from `before` (a remote
+hook: unreachable, timed out, no verdict) or `Err` from `in_txn`.
+
+- **Closed** (the default, for anything that can deny): `before` refuses the call, `in_txn` rolls the write back.
+- **Open**: the failure is ignored and the call goes on.
+
+## Operations a hook hears
+
+`ops()` returns an `OpSet`: `OpSet::ALL` or `OpSet::only(&[..])`, with tool names (`memory_remember` or just `remember`) and the
+groups `"writes"` and `"reads"`. A hook that does not listen to an operation is never asked about it and never told `done`.
+
+## The authorizer as a hook
+
+```rust
+pub fn authorizer<A: Authorizer>(a: A) -> impl Hook
+```
+
+`trait Authorizer { scope, check, commit, filter (allow_result), settle }` is unchanged. The adapter maps:
+`scope(principal)` (asked once, on the first call) and `check` to `before`; `commit` to `in_txn`; `allow_result` to `after` (for
+`memory_answer`); `settle` to `done`. Every target of a call is checked, and a call with one allowed and one denied target settles the
+allowed one as `NoEffect` at once. `Access::connect` plus `handle_with` use the same adapter, so existing hosts and tests are unchanged.
+
+## Shipped example hooks (`smriti_mcp::hooks::examples`)
+
+| Hook | Stage | What it does |
+|---|---|---|
+| `RedactWrites` | `before` | masks e-mail addresses (`[email]`) and phone numbers (`[phone]`) in the text of `memory_remember` (also each note of `notes`) and `memory_update`. Plain dates and ids stay. |
+| `NotifyOnRemember` | `done` | after a `memory_remember` that took effect, calls your `post(url, json)` with `{event, request_id, principal, notes: [{kind, subject}]}`. Never the text. A failed post is ignored. |
+| `AuditRows` | `in_txn` | writes a row in `smr_hook_audit(request_id, op, principal, targets, at_s)` for each write, in the write's own transaction: the row exists if and only if the write does. |
+
+## Transaction rules
+
+- A write runs in one storage transaction. `in_txn` hooks run inside it, after the write and before commit, in list order; an `Err` from a
+  fail-closed hook rolls back the note and every row any hook wrote. Only code in the same process can join it (a Rust host with
+  `handle_hooked`).
+- `before` and `after` run outside the transaction; `done` and `error` run after it ended, so they cannot undo anything: they react.
+- A remote hook has no `in_txn`. To charge or audit atomically, do it in `/before` and undo it on `/done` with `no_effect`, or use the
+  in-process `AuditRows`.
+- `memory_erase` runs no transaction hook (it destroys the whole store).
+
+## Cloudflare host
+
+The Worker keeps the list in the variable `SMRITI_HOOKS` (JSON). Each entry:
+
+```json
+[
+  {"id": "authz", "kind": "authorizer", "binding": "AUTHORIZER_SVC"},
+  {"id": "audit", "kind": "hook", "url": "https://hooks.example/smriti", "ops": ["writes"], "failure": "open", "timeout_ms": 3000}
+]
+```
+
+- `binding` is the name of a service binding of the Worker (its `fetch` is called), or `url` is a base URL. One of them is required.
+- `kind`: `"hook"` (the default) or `"authorizer"`. `ops`, `failure` (`"closed"` default, `"open"`) and `timeout_ms` (default 5000) are optional.
+- The bearer token of an entry is the Worker secret `SMRITI_HOOK_TOKEN_<ID>` (the id upper-cased, other characters as `_`).
+- `SMRITI_AUTHORIZER` / `SMRITI_AUTHORIZER_URL` / `SMRITI_AUTHORIZER_TOKEN` still work and mean a list of one authorizer entry.
+- A list that does not parse, or names a missing binding, makes the Worker fail the request: it never runs without hooks the owner asked for.
+
+A `kind: "hook"` entry gets JSON POSTs (replies are JSON; any non-2xx, timeout or malformed reply is a failure under its policy):
+
+| Path | Body | Reply |
+|---|---|---|
+| `/before` | `{request_id, principal, op: {name, args, targets: [{kind, subject, id}], scope}}` | `{verdict: "allow" \| "deny", reason?, args?, scope?}`. `args` replaces the call's arguments, `scope` narrows it. |
+| `/after` | `{request_id, principal, op: "<tool name>", output: {notes: [{key, kind, subject, text}]}}` | `{notes: [{key, text?}]}` (keep these, with this text) |
+| `/done` | `{request_id, principal, op: "<tool name>", outcome: "effect" \| "no_effect"}` | ignored |
+| `/error` | `{request_id, principal, op: "<tool name>", error}` | ignored |
+
+There is no `/txn`. The object's wasm is synchronous and the transaction lives inside it: only a hook running in the same process
+(a Rust host with `handle_hooked`) can join it, and a network call from inside would hold the write open on a service Smriti
+cannot time out or roll back for it. A remote hook that must charge or audit atomically should do it in `/before` and undo it on
+`/done` with `no_effect` (the same release the authorizer's `settle` gives), or the audit row can be written in-process
+with `AuditRows`.
+
+A `kind: "authorizer"` entry keeps its endpoints, `/scope`, `/check`, `/filter` and `/settle` (see [AUTHORIZER.md](AUTHORIZER.md)),
+through the same adapter semantics, and may sit anywhere in the list.
+
+How a message runs (`hosts/cloudflare/hooks.mjs`): the connection's scope from each authorizer entry; the wasm lists the calls
+in the message (`hook_plan`, running nothing); for each call the entries that listen to it are asked in order; for `memory_answer`
+the notes it would offer are filtered before any reaches the model; the wasm runs the message with the answers (a call nobody
+answered for is refused); `/after` narrows what a read returns; `/done` (or `/error` then `/done`) is sent to every entry that allowed
+the call. Limits of planning ahead: a message that reads a note it writes itself is refused when hooks are remote; a call whose
+arguments a hook rewrote is stored without a vector (a vector of the original text would leak it) and the object's backfill embeds
+the new text later.
+
+## Local server (`smriti serve`, `smriti stdio`)
+
+The laptop server takes the same JSON list as Cloudflare, from `--hooks FILE` or the variable `SMRITI_HOOKS` (a file name, or the
+JSON itself when it starts with `[`). It is read once at start; a list that does not parse stops the server.
+
+```json
+["redact", "audit", "notify:https://hooks.example/events",
+ {"id": "log", "url": "http://127.0.0.1:8797", "ops": ["writes"], "failure": "open", "timeout_ms": 3000},
+ {"id": "authz", "kind": "authorizer", "url": "http://127.0.0.1:8799"}]
+```
+
+- A string is a built-in, in-process: `redact` (`RedactWrites`), `audit` (`AuditRows`, a row in `smr_hook_audit` inside each write's
+  transaction) and `notify:<url>` (`NotifyOnRemember`, a JSON POST after a remember; never the text).
+- An object is a remote hook (kind `hook`, the default) or authorizer, with `url` (not `binding`: a service binding exists only on
+  Cloudflare), `ops`, `failure` (`closed` default, `open`) and `timeout_ms` (default 5000). The bearer token is
+  `$SMRITI_HOOK_TOKEN_<ID>`, as on Cloudflare.
+- The principal is `local`. The wire shapes are the ones in the table above, so one remote hook serves both hosts unchanged.
+- Unlike Cloudflare there is no planning step: each call is run through the list as it happens, and the built-ins are in the
+  same transaction as the write. A remote `/after` that fails removes every note from the reply when the entry is `closed`.
+- Hooks apply to `serve` and `stdio`. `smriti export`, `import` and `erase` on the command line do not run them.
+
+## Plan-then-run limits (Cloudflare)
+
+The wasm is synchronous, so the Worker asks the hooks first and then runs the message with the answers. Consequences:
+
+- A message that reads a note it writes in the same batch is refused when hooks are remote (the read could not be planned).
+- A call whose arguments a hook rewrote is stored without a vector (a vector of the original text would leak it); the object's
+  backfill embeds the new text later.
+- A hook sees the arguments as sent plus the earlier hooks' changes, never the result of the call (only `/after` sees notes read).
+- There is no `/txn` (see above).
+
+## Writing an authorizer as an HTTP hook
+
+An entry with `"kind": "authorizer"` answers `/scope`, `/check`, `/filter` and `/settle`; the shapes are in [AUTHORIZER.md](AUTHORIZER.md)
+and a 20-line Node one is `examples/hooks/authorizer.mjs`. Its failure is always closed (an unreachable authorizer is a deny).
+In Rust, implement `Authorizer` and push `authorizer(a)` into the chain (see the README, "Write an authorizer").

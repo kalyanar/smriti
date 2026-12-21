@@ -108,6 +108,51 @@ Also `--embed-model`, `--embed-url`, `--chat-url`, `--chat-key-file`, `--embed-k
 from a file or typed at a hidden prompt, never taken from the command line or printed, and an existing key is kept when you run
 it again. `smriti serve --help` lists the same settings for a laptop.
 
+## Hooks
+
+A hook is a listener that every call passes through, in list order. It can allow or deny the call, change what goes in (`before`),
+join the write's own transaction (`in_txn`), trim what comes back (`after`), or react once the call is over (`done`, `error`).
+An empty list changes nothing. Quick start with a remote hook (any language; this one is Node):
+
+```sh
+node examples/hooks/log-hook.mjs 8797 &        # logs each call as a JSON line, masks e-mail addresses, refuses memory_forget
+echo '[{"id":"log","url":"http://127.0.0.1:8797"}, "audit"]' > hooks.json
+smriti serve --hooks hooks.json                # laptop; a built-in is a plain string: "redact", "audit", "notify:<url>"
+# Cloudflare: set the variable SMRITI_HOOKS to the same list, with "kind":"hook" on each remote entry
+```
+
+In Rust, in-process: `let mut chain = Chain::new("me"); chain.push(&mut RedactWrites);` then `handle_hooked(&mut db, &env,
+&mut Access::open(Scopes::ALL), &mut chain, body, &mut models)`.
+
+The first hook that denies stops the list, and every hook that had already allowed hears `done(no_effect)`, so nobody stays charged
+for a refused call. A hook can only narrow what comes back, never widen it. A remote hook cannot join the write's transaction;
+an in-process one can. Read next: [docs/HOOKS.md](docs/HOOKS.md) (the reference), [docs/EXAMPLES.md](docs/EXAMPLES.md) (runnable
+examples), [examples/hooks/sample-run.md](examples/hooks/sample-run.md) (a real run with its log) and [docs/DESIGN.md](docs/DESIGN.md).
+
+## Write an authorizer
+
+An authorizer is the older and narrower form: it decides who may see or change which notes. Implement `Authorizer` and wrap it:
+
+```rust
+struct OnlyAna;
+impl Authorizer for OnlyAna {
+    fn scope(&mut self, _principal: &str) -> Result<Scope, String> {
+        Ok(Scope { subjects: Some(vec!["ana".into()]), kinds: None })        // what this connection may see at all
+    }
+    fn check(&mut self, _request_id: &str, _action: &str, t: &Target) -> Decision {
+        if t.kind == "secret" { Decision::Deny("secrets are not for this client".into()) } else { Decision::Allow }
+    }
+    fn settle(&mut self, _request_id: &str, _outcome: Outcome) {}           // release a charge if there was one
+    fn allow_result(&mut self, _request_id: &str, _action: &str, _t: &Target) -> bool { true }   // per note, for memory_answer
+}
+let mut access = Access::connect(Scopes::ALL, "client-1", &mut OnlyAna)?;   // or: chain.push(&mut authorizer(OnlyAna))
+handle_with(&mut db, &env, &mut access, body, &mut models);
+```
+
+On Cloudflare, an entry with `"kind": "authorizer"` answers `/scope`, `/check`, `/filter` and `/settle`. Both forms are the same
+thing underneath: `authorizer(a)` is a hook, and the old calls are mapped onto `before`, `in_txn`, `after` and `done`.
+Subjects, scopes and the exact order of calls are in `docs/AUTHORIZER.md`.
+
 ## What it costs
 
 At small use (about 30 notes a day and 100 answers a month), Cloudflare's free plan covers the Worker and the SQLite Durable

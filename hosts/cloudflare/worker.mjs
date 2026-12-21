@@ -5,6 +5,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { OAuthAuthorizationServer, OAuthResourceServer, AuthorizationError, CimdFetchError } from "@cloudflare/workers-oauth-provider";
 import wasmModule from "./smriti.wasm";
+import { hooksOf, hookedRpc } from "./hooks.mjs";
 
 const SCOPES = ["smriti:read", "smriti:write", "smriti:admin"];
 const DAY_S = 86400;
@@ -199,7 +200,7 @@ export class SmritiStore extends DurableObject {
   }
   /// One MCP message (or batch) for a caller with `scopes`. Returns the reply text, null for a notification, and, for
   /// an erase, destroys the object's whole storage afterwards.
-  async rpc(scopes, body) {
+  async rpc(scopes, body, principal = "unknown") {
     const want = textToEmbed(body);
     const e0 = performance.now();
     const embed = want ? (want.texts ? await embedMany(this.env, want.texts) : await embedText(this.env, want.text, want.query)) : null;
@@ -207,6 +208,17 @@ export class SmritiStore extends DurableObject {
     const floor = Number(this.env.SMRITI_EMBED_FLOOR);
     const common = { ...(this.env.SMRITI_BRAIN === "off" ? { brain: false } : {}), ...(embed ? { embed, dim: Math.min((embed.vector ?? embed.vectors[0]).length, 1024) } : {}), ...(Number.isFinite(floor) && this.env.SMRITI_EMBED_FLOOR ? { floor } : {}) };
     let chat;
+    const hooks = hooksOf(this.env);
+    if (hooks.length) { // hooks are configured: ask them first (hooks.mjs), then run the call with their answers
+      const ask = want?.answer ? { question: want.question } : undefined;
+      const c0 = performance.now();
+      const { out, chat: text } = await hookedRpc(hooks, principal, (o) => this.#wasm(o), { scopes, body, common, answer: ask,
+        chat: async (messages) => { let t = await chatText(this.env, messages, 1200, this.#extras());
+          if (t !== undefined && !this.#wasm({ op: "answer_ok", reply: t }).ok) t = await chatText(this.env, messages, 1200, this.#extras());
+          return t; } });
+      if (text !== undefined) embedMs += performance.now() - c0;
+      return await this.#finish(out, embed, embedMs);
+    }
     if (want?.answer) { // retrieval first (the wasm), then the model call (async, here), then the check (the wasm again)
       const prep = this.#wasm({ op: "answer_prepare", question: want.question, ...common });
       if (!prep.err && prep.notes > 0) { const c0 = performance.now(); chat = await chatText(this.env, prep.messages, 1200, this.#extras());
@@ -215,6 +227,9 @@ export class SmritiStore extends DurableObject {
         embedMs += performance.now() - c0; }
     }
     const out = this.#wasm({ scopes, body, ...common, ...(chat !== undefined ? { chat } : {}) });
+    return await this.#finish(out, embed, embedMs);
+  }
+  async #finish(out, embed, embedMs) {
     if (out.err) throw new Error(out.err);
     if (out.erased) { await this.ctx.storage.deleteAll(); await this.ctx.storage.deleteAlarm(); }
     // Work is queued only when a model is set and a note was stored without its vector: the alarm exists only then.
@@ -487,7 +502,7 @@ function resourceServer(origin, server) {
       resourceMetadata: { resource: `${origin}/mcp`, authorization_servers: [origin], bearer_methods_supported: ["header"], resource_name: "Smriti" },
       requiredScopes: ["smriti:read"],
       validateToken: (env) => (resource, token) => server.validateToken(resource, token, env),
-      handler: { fetch: (request, env, ctx) => call(request, env, ctx.auth.scope.join(" ")) },
+      handler: { fetch: (request, env, ctx) => call(request, env, ctx.auth.scope.join(" "), String(ctx.auth.userId ?? ctx.auth.clientId ?? "oauth")) },
     });
     resourceServers.set(origin, rs);
   }
@@ -506,7 +521,7 @@ export default {
       if (url.pathname.startsWith("/.well-known/oauth-protected-resource") || url.pathname === "/mcp") {
         // An optional static token for scripts that cannot do OAuth: read and write, never admin; none unless the person set one.
         const bearer = (request.headers.get("authorization") || "").match(/^Bearer (\S{1,4096})$/)?.[1];
-        if (bearer && env.SMRITI_API_TOKEN && (await same(bearer, env.SMRITI_API_TOKEN))) return await call(request, env, "smriti:read smriti:write");
+        if (bearer && env.SMRITI_API_TOKEN && (await same(bearer, env.SMRITI_API_TOKEN))) return await call(request, env, "smriti:read smriti:write", "api-token");
         return await resourceServer(url.origin, server).fetch(request, oauthEnv, ctx);
       }
       if (url.pathname.startsWith("/.well-known/") || url.pathname.startsWith("/v1/oauth/")) return await server.fetch(request, oauthEnv, ctx);
@@ -528,13 +543,19 @@ export default {
 };
 
 /// One MCP message for a caller with `scopes`, answered by the person's object.
-async function call(request, env, scopes) {
+async function call(request, env, scopes, principal) {
   if (request.method !== "POST") return new Response(null, { status: 405, headers: { allow: "POST" } });
   const body = await request.text();
   if (body.length > 262144) return json({ error: "request too large" }, 413);
   const t0 = performance.now();
   const stub = env.STORE.get(env.STORE.idFromName(OWNER));
-  const { body: reply, embedMs } = await stub.rpc(scopes, body);
+  let result;
+  try { result = await stub.rpc(scopes, body, principal); } catch (e) {
+    // The authorizer refused the connection or could not be asked for its scope: closed, never open.
+    if (String(e?.message || e).includes("authorizer")) return json({ error: "not authorized" }, 403);
+    throw e;
+  }
+  const { body: reply, embedMs } = result;
   const total = performance.now() - t0;
   const timing = { "server-timing": `store;dur=${Math.max(0, total - embedMs).toFixed(1)}, model;dur=${embedMs.toFixed(1)}` };
   if (reply === null || reply === undefined) return new Response(null, { status: 202, headers: timing });

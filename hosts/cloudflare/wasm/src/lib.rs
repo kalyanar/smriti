@@ -3,7 +3,9 @@
 //! (`transactionSync`), `h_now`, `h_random`.
 use smriti_memory::{Db, MemoryError, Sql};
 use serde_json::{Value, json};
-use smriti_mcp::{Env, Models, Precomputed, PrecomputedChat, Scopes, handle};
+use smriti_mcp::authz::{Access, Decided, Decision, Outcome, Planned, Target, parse_scope};
+use smriti_mcp::hooks::{Chain, Preset, Presets};
+use smriti_mcp::{Env, Models, Precomputed, PrecomputedChat, Scopes};
 use std::cell::{Cell, RefCell};
 
 #[link(wasm_import_module = "env")]
@@ -111,6 +113,35 @@ impl Env for Host {
     }
 }
 
+fn decided_of(auth: &Value) -> Decided {
+    let calls = auth["calls"].as_array().into_iter().flatten().map(|c| Planned {
+        request_id: c["request_id"].as_str().unwrap_or("").to_string(),
+        action: c["action"].as_str().unwrap_or("").to_string(),
+        kind: c["kind"].as_str().unwrap_or("").to_string(),
+        subject: c["subject"].as_str().unwrap_or("").to_string(),
+        id: c["id"].as_str().unwrap_or("").to_string(),
+        decision: if c["allow"].as_bool() == Some(true) { Decision::Allow } else { Decision::Deny(c["reason"].as_str().unwrap_or("denied").to_string()) },
+    }).collect();
+    let results = auth["results"].as_array().map(|a| a.iter().filter_map(|k| k.as_str().map(String::from)).collect());
+    Decided::new(calls, results)
+}
+
+/// The answers a host fetched from its remote hooks: `{scope, calls: [{seq, name, deny?, args?, scope?}], answer_keys: [key] | null}` (see `hook_plan`).
+fn presets_of(h: &Value) -> Result<Presets, String> {
+    let mut calls = Vec::new();
+    for c in h["calls"].as_array().into_iter().flatten() {
+        calls.push(Preset {
+            seq: c["seq"].as_u64().unwrap_or(0) as usize,
+            name: c["name"].as_str().unwrap_or("").to_string(),
+            deny: c["deny"].as_str().map(String::from),
+            args: c.get("args").filter(|a| a.is_object()).cloned(),
+            scope: parse_scope(&c["scope"])?,
+        });
+    }
+    let keys = h["answer_keys"].as_array().map(|a| a.iter().filter_map(|k| k.as_str().map(String::from)).collect());
+    Ok(Presets::new(calls, keys))
+}
+
 /// `{"scopes":"smriti:read smriti:write","body":"<json-rpc>","embed":{"model","vector"},"dim":768}` -> `{"body":"<reply or null>","erased":bool}` or `{"err":..}`.
 fn serve(request: Value) -> Value {
     if let Some(op) = request["op"].as_str() {
@@ -143,11 +174,41 @@ fn serve(request: Value) -> Value {
     let dim = request["dim"].as_u64().unwrap_or(0) as usize;
     let mut chat = request["chat"].as_str().map(|r| PrecomputedChat(r.to_string()));
     let mut models = Models { embed: pre.as_mut().map(|p| p as &mut dyn smriti_memory::Embedder), chat: chat.as_mut().map(|c| c as &mut dyn smriti_mcp::Chat), dim, brain: request["brain"].as_bool().unwrap_or(true), floor: request["floor"].as_f64().map(|f| f as f32) };
-    let (reply, after) = handle(&mut db, &Host, Scopes::parse(scopes), body, &mut models);
+    // `auth` (set when the host has an authorizer): `{scope, calls: [{request_id, action, kind, subject, id, allow, reason}], results: [key] | null}`,
+    // the answers the host fetched from the authorizer for this message (see `auth_plan`). What they do not cover is refused.
+    let auth = request.get("auth").filter(|a| a.is_object());
+    let mut decided = auth.map(decided_of);
+    let scope = match auth.map(|a| parse_scope(&a["scope"])).transpose() {
+        Ok(s) => s.flatten(),
+        Err(e) => return json!({"err":e}),
+    };
+    let mut access = Access { scopes: Scopes::parse(scopes), scope, authorizer: decided.as_mut().map(|d| d as &mut dyn smriti_mcp::authz::Authorizer) }.normalized();
+    // `hooks` (set when the host has remote hooks): the answers fetched for this message, run as one hook (see `presets_of`).
+    let hooks = request.get("hooks").filter(|a| a.is_object());
+    let mut presets = match hooks.map(presets_of).transpose() {
+        Ok(p) => p,
+        Err(e) => return json!({"err":e}),
+    };
+    let hscope = match hooks.map(|h| parse_scope(&h["scope"])).transpose() {
+        Ok(s) => s.flatten(),
+        Err(e) => return json!({"err":e}),
+    };
+    if hooks.is_some() {
+        access.scope = hscope;
+        access = access.normalized();
+    }
+    let mut chain = Chain::new(request["principal"].as_str().unwrap_or(""));
+    if let Some(p) = presets.as_mut() {
+        chain.push(p);
+    }
+    let (reply, after) = smriti_mcp::handle_hooked(&mut db, &Host, &mut access, &mut chain, body, &mut models);
+    drop(chain);
+    let finished: Vec<Value> = presets.map(|p| p.finished.iter().map(|(s, o)| json!({"seq":s,"effect":*o == Outcome::Effect})).collect()).unwrap_or_default();
     if after.erased {
         MADE.with(|m| m.set(false));
     }
-    json!({"body":reply,"erased":after.erased,"wrote":after.wrote,"backfill":after.backfill,"brain":after.brain})
+    let settled: Vec<Value> = decided.map(|d| d.settled.iter().map(|(r, o)| json!({"request_id":r,"effect":*o == Outcome::Effect})).collect()).unwrap_or_default();
+    json!({"body":reply,"erased":after.erased,"wrote":after.wrote,"backfill":after.backfill,"brain":after.brain,"settled":settled,"finished":finished})
 }
 
 #[unsafe(no_mangle)]
@@ -210,6 +271,22 @@ fn job(op: &str, request: &Value) -> Value {
                 let items: Vec<Value> = smriti_mcp::missing(db, request["limit"].as_u64().unwrap_or(20) as usize)?.into_iter().map(|(id, t)| json!([id, t])).collect();
                 Ok(json!({"items":items,"reset":reset}))
             }
+            // What a message would ask the authorizer, in order, with nothing run: `{"op":"auth_plan","scopes":s,"body":b,"auth":{"scope":..}}`
+            // -> `{"asked":[{action,kind,subject,id}]}`. The shell fetches the authorizer's answers and runs the message with them.
+            "auth_plan" => {
+                let scope = parse_scope(&request["auth"]["scope"]).map_err(MemoryError)?;
+                let mut models = Models { embed: None, chat: None, dim, brain: false, floor: None };
+                let asked = smriti_mcp::authz::plan(db, &Host, scope, Scopes::parse(request["scopes"].as_str().unwrap_or("")), request["body"].as_str().unwrap_or(""), &mut models);
+                Ok(json!({"asked":asked.iter().map(|a| json!({"action":a.action,"kind":a.kind,"subject":a.subject,"id":a.id})).collect::<Vec<_>>()}))
+            }
+            // What a message would ask its hooks, in order, with nothing run: `{"op":"hook_plan","scopes":s,"body":b,"hooks":{"scope":..}}`
+            // -> `{"ops":[{seq,name,args,targets:[{kind,subject,id}]}]}`. The shell asks the remote hooks and runs the message with their answers.
+            "hook_plan" => {
+                let scope = parse_scope(&request["hooks"]["scope"]).map_err(MemoryError)?;
+                let mut models = Models { embed: None, chat: None, dim, brain: false, floor: None };
+                let ops = smriti_mcp::hooks::plan(db, &Host, scope, Scopes::parse(request["scopes"].as_str().unwrap_or("")), request["body"].as_str().unwrap_or(""), &mut models);
+                Ok(json!({"ops":ops.iter().map(|o| json!({"seq":o.seq,"name":o.name,"args":o.args,"targets":o.targets.iter().map(|t| json!({"kind":t.kind,"subject":t.subject,"id":t.id})).collect::<Vec<_>>()})).collect::<Vec<_>>()}))
+            }
             // The question's prompt, for the shell's chat call: `{"op":"answer_prepare","question":q,"embed":{..},"dim":d}`.
             "answer_prepare" => {
                 let mut pre = request["embed"]["vector"].as_array().map(|a| Precomputed {
@@ -218,7 +295,23 @@ fn job(op: &str, request: &Value) -> Value {
                     batch: Vec::new(),
                 });
                 let mut models = Models { embed: pre.as_mut().map(|p| p as &mut dyn smriti_memory::Embedder), chat: None, dim, brain: true, floor: request["floor"].as_f64().map(|f| f as f32) };
-                let p = smriti_mcp::answer::prepare(db, &mut models, request["question"].as_str().unwrap_or(""), unsafe { h_now() } as i64)?;
+                let question = request["question"].as_str().unwrap_or("");
+                let now = unsafe { h_now() } as i64;
+                // With an authorizer (`auth`): `{"auth":{"scope":..,"candidates":true}}` lists the notes that would be offered,
+                // `{"auth":{"scope":..,"results":[key]}}` offers only those the per-result filter let through.
+                if let Some(auth) = request.get("auth").or(request.get("hooks")).filter(|a| a.is_object()) {
+                    let scope = parse_scope(&auth["scope"]).map_err(MemoryError)?;
+                    let scope = scope.filter(|s| s.subjects.is_some() || s.kinds.is_some());
+                    let allowed: std::collections::BTreeSet<String> = auth["results"].as_array().into_iter().flatten().filter_map(|k| k.as_str().map(String::from)).collect();
+                    let listing = auth["candidates"].as_bool() == Some(true);
+                    let mut seen: Vec<Value> = Vec::new();
+                    let mut filter = |t: &Target| {
+                        if listing { seen.push(json!({"id":t.id,"kind":t.kind,"subject":t.subject})); true } else { allowed.contains(t.id) }
+                    };
+                    let p = smriti_mcp::answer::prepare_with(db, &mut models, question, now, scope.as_ref(), Some(&mut filter))?;
+                    return Ok(if listing { json!({"candidates":seen}) } else { json!({"notes":p.notes.len(),"messages":p.messages}) });
+                }
+                let p = smriti_mcp::answer::prepare(db, &mut models, question, now)?;
                 Ok(json!({"notes":p.notes.len(),"messages":p.messages}))
             }
             // Whether a chat reply is in the expected form: the shell retries once when it is not.

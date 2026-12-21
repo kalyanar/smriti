@@ -13,6 +13,7 @@ use crate::{Db, Embedder, Kind, MemoryError, Result, SEGMENT, Sql};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
 /// The Devanagari-safe tokenizer: `unicode61`'s default categories cut words at vowel signs (`ब` alone
@@ -75,6 +76,52 @@ impl Default for Config {
             max_body: 65_536,
             min_cosine: None,
         }
+    }
+}
+
+/// The subject a note has when none is named: the person's own. A note stored with an empty subject (older stores) counts as this.
+pub const OWN_SUBJECT: &str = "me";
+
+/// A limit on which notes a read may see: a list of subjects and a list of kinds. `None` for a list means no limit on that
+/// axis; `Some(empty)` matches nothing. It is applied inside the query, before ranking and before the result limit, so a note
+/// outside it is never returned, never counted and never takes a slot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Scope {
+    pub subjects: Option<Vec<String>>,
+    pub kinds: Option<Vec<String>>,
+}
+impl Scope {
+    /// Whether a note with this subject (empty: [`OWN_SUBJECT`]) and kind is inside.
+    pub fn allows(&self, subject: &str, kind: &str) -> bool {
+        let subject = if subject.is_empty() { OWN_SUBJECT } else { subject };
+        self.subjects.as_ref().is_none_or(|v| v.iter().any(|x| x == subject))
+            && self.kinds.as_ref().is_none_or(|v| v.iter().any(|x| x == kind))
+    }
+    /// The two scopes together: a note must be inside both. A list on one side only is kept; on both sides, the common part.
+    pub fn narrow(&self, other: &Scope) -> Scope {
+        fn both(a: &Option<Vec<String>>, b: &Option<Vec<String>>) -> Option<Vec<String>> {
+            match (a, b) {
+                (None, x) | (x, None) => x.clone(),
+                (Some(a), Some(b)) => Some(a.iter().filter(|x| b.contains(x)).cloned().collect()),
+            }
+        }
+        Scope { subjects: both(&self.subjects, &other.subjects), kinds: both(&self.kinds, &other.kinds) }
+    }
+    /// ` AND ...` terms over a `smriti_mem_item` aliased `i`, with their parameters; empty when nothing is limited.
+    pub fn clause(&self) -> (String, Vec<Sql>) {
+        let (mut sql, mut params) = (String::new(), Vec::new());
+        let mut term = |column: &str, list: &Option<Vec<String>>| {
+            let Some(list) = list else { return };
+            if list.is_empty() {
+                sql.push_str(" AND 0");
+                return;
+            }
+            sql.push_str(&format!(" AND {column} IN ({})", vec!["?"; list.len()].join(",")));
+            params.extend(list.iter().map(|x| Sql::Text(x.clone())));
+        };
+        term("COALESCE(NULLIF(i.subject, ''), 'me')", &self.subjects);
+        term("i.kind", &self.kinds);
+        (sql, params)
     }
 }
 
@@ -655,15 +702,19 @@ fn keyword(
     expression: &str,
     codes: &str,
     depth: usize,
+    scope: Option<&Scope>,
 ) -> Result<Vec<(i64, f64)>> {
     if expression.is_empty() {
         return Ok(Vec::new());
     }
+    let (limit, mut params) = scope.map_or_else(Default::default, Scope::clause);
+    params.insert(0, expression.into());
+    params.push((depth as i64).into());
     let rows = db.query(
         &format!(
-            "SELECT smriti_mem_fts.rowid, round(bm25(smriti_mem_fts), 9) AS s FROM smriti_mem_fts JOIN smriti_mem_item i ON i.id = smriti_mem_fts.rowid WHERE smriti_mem_fts MATCH ? AND i.state = 0 AND i.section IN ({codes}) ORDER BY s, smriti_mem_fts.rowid LIMIT ?"
+            "SELECT smriti_mem_fts.rowid, round(bm25(smriti_mem_fts), 9) AS s FROM smriti_mem_fts JOIN smriti_mem_item i ON i.id = smriti_mem_fts.rowid WHERE smriti_mem_fts MATCH ? AND i.state = 0 AND i.section IN ({codes}){limit} ORDER BY s, smriti_mem_fts.rowid LIMIT ?"
         ),
-        &[expression.into(), (depth as i64).into()],
+        &params,
     )?;
     rows.iter()
         .map(|r| {
@@ -685,6 +736,7 @@ fn vectors(
     model: &str,
     q: &[f32],
     allowed: &[bool; 256],
+    in_scope: Option<&BTreeSet<i64>>,
 ) -> Result<(VectorLeg, Vec<i64>)> {
     match meta(db, "vectors")? {
         None => return Ok((VectorLeg::Empty, Vec::new())),
@@ -710,6 +762,13 @@ fn vectors(
             }
             let before = best.len();
             vector::scan_segment(&qi, s * SEGMENT, &tags, &vecs, dim, allowed, &mut best);
+            if let Some(ids) = in_scope {
+                // The vector tags know sections only: a scope's subject and kind limits are applied here, before any ranking.
+                let mut at = before;
+                while at < best.len() {
+                    if ids.contains(&best[at].0) { at += 1; } else { best.swap_remove(at); }
+                }
+            }
             if let Some(f) = floor {
                 let mut at = before;
                 while at < best.len() {
@@ -740,7 +799,22 @@ pub fn search(
     sections: &[&str],
     k: usize,
 ) -> Result<Found> {
-    search_inner(db, cfg, text, query_vector, None, sections, k)
+    search_inner(db, cfg, text, query_vector, None, sections, k, None)
+}
+
+/// [`search`] limited to the notes inside `scope` (`None`: no limit). The limit is part of the query: it comes before the
+/// ranking and before `k`.
+#[allow(clippy::too_many_arguments)]
+pub fn search_scoped(
+    db: &mut dyn Db,
+    cfg: &Config,
+    text: &str,
+    query_vector: Option<(&str, &[f32])>,
+    sections: &[&str],
+    k: usize,
+    scope: Option<&Scope>,
+) -> Result<Found> {
+    search_inner(db, cfg, text, query_vector, None, sections, k, scope)
 }
 
 /// [`search`], embedding the question with `embedder` when vectors are on. An embedder failure gives the
@@ -752,6 +826,20 @@ pub fn search_embedded(
     embedder: Option<&mut dyn Embedder>,
     sections: &[&str],
     k: usize,
+) -> Result<Found> {
+    search_embedded_scoped(db, cfg, text, embedder, sections, k, None)
+}
+
+/// [`search_embedded`] limited to the notes inside `scope`.
+#[allow(clippy::too_many_arguments)]
+pub fn search_embedded_scoped(
+    db: &mut dyn Db,
+    cfg: &Config,
+    text: &str,
+    embedder: Option<&mut dyn Embedder>,
+    sections: &[&str],
+    k: usize,
+    scope: Option<&Scope>,
 ) -> Result<Found> {
     let (vector, failed) = match embedder {
         Some(e) if cfg.vectors => match e.embed(text, Kind::Query) {
@@ -769,9 +857,11 @@ pub fn search_embedded(
         leg,
         sections,
         k,
+        scope,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn search_inner(
     db: &mut dyn Db,
     cfg: &Config,
@@ -780,6 +870,7 @@ fn search_inner(
     forced: Option<VectorLeg>,
     sections: &[&str],
     k: usize,
+    scope: Option<&Scope>,
 ) -> Result<Found> {
     let mut allowed = [false; 256];
     let mut codes = String::new();
@@ -803,10 +894,10 @@ fn search_inner(
             expression,
         });
     }
-    let mut kw = keyword(db, &expression, &codes, cfg.depth)?;
+    let mut kw = keyword(db, &expression, &codes, cfg.depth, scope)?;
     if cfg.mode == Mode::AndThenOr {
         let or = query::build(text, Mode::Or, cfg.stop, cfg.max_terms);
-        for hit in keyword(db, &or, &codes, cfg.depth)? {
+        for hit in keyword(db, &or, &codes, cfg.depth, scope)? {
             if !kw.iter().any(|x| x.0 == hit.0) {
                 kw.push(hit);
             }
@@ -815,7 +906,20 @@ fn search_inner(
     }
     let (leg, vec_ids) = match (forced, query_vector) {
         (Some(leg), _) => (leg, Vec::new()),
-        (None, Some((model, q))) if cfg.vectors => vectors(db, cfg, model, q, &allowed)?,
+        (None, Some((model, q))) if cfg.vectors => {
+            let ids = match scope {
+                Some(sc) => {
+                    let (limit, params) = sc.clause();
+                    let rows = db.query(
+                        &format!("SELECT i.id FROM smriti_mem_item i WHERE i.state = 0 AND i.section IN ({codes}){limit}"),
+                        &params,
+                    )?;
+                    Some(rows.iter().filter_map(|r| r.first().and_then(Sql::int)).collect::<BTreeSet<i64>>())
+                }
+                None => None,
+            };
+            vectors(db, cfg, model, q, &allowed, ids.as_ref())?
+        }
         _ => (VectorLeg::Off, Vec::new()),
     };
     let kw_ids: Vec<i64> = kw.iter().map(|x| x.0).collect();
@@ -842,6 +946,9 @@ fn search_inner(
         let item = items.swap_remove(at);
         // The section is checked again on the row itself, not only in the index filters.
         if !sections.contains(&item.section.as_str()) {
+            continue;
+        }
+        if scope.is_some_and(|sc| !sc.allows(&item.subject, &item.kind)) {
             continue;
         }
         let keyword_rank = kw.iter().position(|x| x.0 == id);

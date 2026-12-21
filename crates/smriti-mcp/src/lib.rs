@@ -5,6 +5,11 @@
 use smriti_memory::store::{self, Config, Note, State};
 use smriti_memory::{Db, Embedder, Kind, MemoryError, Sql};
 pub mod answer;
+pub mod authz;
+pub mod hooks;
+use authz::{Access, Gate, Target};
+use hooks::{Chain, Op, OwnedTarget, Run};
+use smriti_memory::store::{OWN_SUBJECT, Scope};
 const MAX_IMPORT: usize = 200_000;
 use smriti_memory::brain::{self, own};
 use serde_json::{Value, json};
@@ -394,20 +399,49 @@ fn version_ok(v: &str) -> bool {
 /// Handles one HTTP body or stdio line. `None`: nothing to send back (a notification, or a reply from the client).
 /// A batch answers as an array. The second value says what the host must do afterwards.
 pub fn handle(db: &mut dyn Db, env: &dyn Env, scopes: Scopes, body: &str, models: &mut Models) -> (Option<String>, After) {
+    handle_with(db, env, &mut Access::open(scopes), body, models)
+}
+
+/// [`handle`] for a caller with an [`Access`]: the sign-in's scopes, what the connection may see, and an optional authorizer
+/// (see [`authz`]). With `Access::open(scopes)` it is exactly `handle`. The authorizer runs as a hook ([`hooks::authorizer`]).
+pub fn handle_with(db: &mut dyn Db, env: &dyn Env, access: &mut Access, body: &str, models: &mut Models) -> (Option<String>, After) {
+    handle_hooked(db, env, access, &mut Chain::new(""), body, models)
+}
+
+/// [`handle_with`] with an ordered list of hooks (see [`hooks`]). An authorizer in `access`, if any, runs first as a hook, then
+/// the hooks of `chain` in their order. With no authorizer and an empty chain it is exactly [`handle_with`] on an open access.
+pub fn handle_hooked(db: &mut dyn Db, env: &dyn Env, access: &mut Access, chain: &mut Chain, body: &str, models: &mut Models) -> (Option<String>, After) {
+    let mut ad = access.authorizer.as_deref_mut().map(hooks::connected);
+    let mut all = Chain::new(&chain.principal);
+    if let Some(a) = ad.as_mut() {
+        all.push(a);
+    }
+    for h in chain.hooks.iter_mut() {
+        all.push(&mut **h);
+    }
+    let mut drv = Drive { scopes: access.scopes, scope: access.scope.clone(), chain: all };
     let mut after = After::default();
     let parsed: Result<Value, _> = serde_json::from_str(body);
     let out = match parsed {
         Err(_) => Some(rpc_error(&Value::Null, -32700, "Parse error")),
         Ok(Value::Array(items)) if !items.is_empty() => {
-            let replies: Vec<Value> = items.iter().filter_map(|m| one(db, env, scopes, m, models, &mut after)).collect();
+            let replies: Vec<Value> = items.iter().enumerate().filter_map(|(i, m)| one(db, env, &mut drv, i, m, models, &mut after)).collect();
             if replies.is_empty() { None } else { Some(Value::Array(replies)) }
         }
-        Ok(m) => one(db, env, scopes, &m, models, &mut after),
+        Ok(m) => one(db, env, &mut drv, 0, &m, models, &mut after),
     };
     (out.map(|v| v.to_string()), after)
 }
 
-fn one(db: &mut dyn Db, env: &dyn Env, scopes: Scopes, m: &Value, models: &mut Models, after: &mut After) -> Option<Value> {
+/// What serves one connection: the sign-in's scopes, what the connection may see, and the hooks.
+struct Drive<'c> {
+    scopes: Scopes,
+    scope: Option<Scope>,
+    chain: Chain<'c>,
+}
+
+fn one(db: &mut dyn Db, env: &dyn Env, access: &mut Drive, seq: usize, m: &Value, models: &mut Models, after: &mut After) -> Option<Value> {
+    let scopes = access.scopes;
     let method = m["method"].as_str();
     let id = m.get("id").filter(|v| !v.is_null());
     let Some(method) = method else {
@@ -433,11 +467,231 @@ fn one(db: &mut dyn Db, env: &dyn Env, scopes: Scopes, m: &Value, models: &mut M
                 return Some(json!({"jsonrpc":"2.0","id":id,"result":tool_result(Err(format!("{name} needs the smriti:{} scope, which this sign-in does not have", ["read","write","admin"][tool.scope as usize])))}));
             }
             let args = &m["params"]["arguments"];
-            let r = run(db, env, name, args, models, after).map_err(|e| e.to_string());
+            let r = if access.chain.is_empty() && access.scope.is_none() {
+                run(db, env, name, args, models, after, &mut Gate::new(None))
+            } else {
+                gated(db, env, access, seq, tool, args, models, after)
+            }.map_err(|e| e.to_string());
             json!({"jsonrpc":"2.0","id":id,"result":tool_result(r)})
         }
         other => rpc_error(id, -32601, &format!("Method not found: {other}")),
     })
+}
+
+/// The tools whose results carry no subject, and the ones that rewrite or destroy everything: not for a limited connection.
+fn scope_forbidden(name: &str) -> bool {
+    matches!(name, "memory_pages" | "memory_people" | "memory_facts" | "memory_import_chat" | "memory_resolve" | "memory_person" | "memory_erase")
+}
+fn forbidden(name: &str) -> MemoryError {
+    MemoryError(format!("{name} is not available to a connection limited to some subjects or kinds"))
+}
+
+/// A tool call with a scope or hooks in play (see [`hooks`]): `before` hooks first, then the call (a write runs inside one storage
+/// transaction together with the hooks' `in_txn`, so a refusal there undoes it), then `after` on what it returns, then `done`.
+#[allow(clippy::too_many_arguments)]
+fn gated(db: &mut dyn Db, env: &dyn Env, access: &mut Drive, seq: usize, tool: &Tool, args: &Value, models: &mut Models, after: &mut After) -> Result<Value, MemoryError> {
+    let name = tool.name;
+    let scope0 = access.scope.clone();
+    if scope0.is_some() && scope_forbidden(name) {
+        return Err(forbidden(name));
+    }
+    let covered = access.chain.covers(name);
+    if !covered {
+        return run(db, env, name, args, models, after, &mut Gate::new(scope0));
+    }
+    let mut st = Run::new(hex(env, 8), &access.chain.principal, seq, access.chain.len());
+    let Some(targets) = resolve(db, name, args, scope0.as_ref()) else {
+        // The call would fail its own validation before touching anything. If it does not, something is wrong: it never went
+        // through the hooks, so its effect is undone (a write) or its result withheld (a read).
+        let mut local = After::default();
+        let r = guarded(db, tool, &mut |d| run(d, env, name, args, models, &mut local, &mut Gate::new(scope0.clone())));
+        return match r {
+            Err(e) => Err(e),
+            Ok(_) => Err(MemoryError("The call was not checked by the hooks".into())),
+        };
+    };
+    let mut op = Op { name: name.into(), args: args.clone(), targets: targets.clone(), scope: scope0.clone() };
+    if let Err(reason) = access.chain.before(&mut st, &mut op) {
+        return Err(MemoryError(format!("Not allowed: {reason}")));
+    }
+    let scope = match (&scope0, &op.scope) {
+        (Some(a), Some(b)) => Some(a.narrow(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a.clone()),
+        (None, None) => None,
+    }
+    .filter(|s| s.subjects.is_some() || s.kinds.is_some());
+    let bad = if op.targets != targets || resolve(db, name, &op.args, scope0.as_ref()).as_ref() != Some(&targets) {
+        Some("a hook changed what the call is about".to_string())
+    } else if op.args["scope"] != args["scope"] {
+        Some("a hook changed the scope the call asked for".to_string())
+    } else if scope.is_some() && scope_forbidden(name) {
+        Some(forbidden(name).0)
+    } else {
+        None
+    };
+    if let Some(b) = bad {
+        access.chain.release(&mut st);
+        return Err(MemoryError(format!("Not allowed: {b}")));
+    }
+    op.scope = scope.clone();
+    let in_tx = !tool.read_only && name != "memory_erase";
+    let mut local = After::default();
+    let mut result = {
+        let mut gate = Gate::hooked(scope, &mut access.chain, &mut st);
+        if in_tx {
+            let mut out: Option<Result<Value, MemoryError>> = None;
+            let rolled = db.transaction(&mut |tx| {
+                local = After::default();
+                let r = run(tx, env, name, &op.args, models, &mut local, &mut gate).and_then(|v| gate.in_txn(&op, tx).map(|()| v));
+                let fail = r.as_ref().err().cloned();
+                out = Some(r);
+                fail.map_or(Ok(()), Err)
+            });
+            match (out, rolled) {
+                (Some(r), _) => r,
+                (None, Err(e)) => Err(e),
+                (None, Ok(())) => Err(MemoryError("The call did not run".into())),
+            }
+        } else {
+            run(db, env, name, &op.args, models, &mut local, &mut gate)
+        }
+    };
+    if in_tx {
+        if result.is_ok() {
+            after.erased |= local.erased;
+            after.wrote |= local.wrote;
+            after.backfill |= local.backfill;
+            after.brain |= local.brain;
+        }
+    } else {
+        after.erased |= local.erased;
+        after.wrote |= local.wrote;
+        after.backfill |= local.backfill;
+        after.brain |= local.brain;
+    }
+    if let Ok(v) = result.as_mut()
+        && let Err(e) = narrow_reply(name, v, &mut access.chain, &mut st)
+    {
+        result = Err(e);
+    }
+    let outcome = result.as_ref().map(|_| ()).map_err(|e| e.to_string());
+    access.chain.finish(&mut st, &outcome);
+    result
+}
+
+/// Runs `f` so that a write it makes is undone whatever it returns (a read just runs).
+fn guarded(db: &mut dyn Db, tool: &Tool, f: &mut dyn FnMut(&mut dyn Db) -> Result<Value, MemoryError>) -> Result<Value, MemoryError> {
+    if tool.read_only {
+        return f(db);
+    }
+    let mut out: Option<Result<Value, MemoryError>> = None;
+    let rolled = db.transaction(&mut |tx| {
+        let r = f(tx);
+        out = Some(r);
+        Err(MemoryError("undone".into()))
+    });
+    match (out, rolled) {
+        (Some(r), _) => r,
+        (None, Err(e)) => Err(e),
+        (None, Ok(())) => Err(MemoryError("The call did not run".into())),
+    }
+}
+
+/// The notes a result is about to return go through the hooks' `after`: each may remove notes or redact their text.
+fn narrow_reply(name: &str, v: &mut Value, chain: &mut Chain, st: &mut Run) -> Result<(), MemoryError> {
+    use hooks::{OutNote, Output};
+    if st.allowed.is_empty() || !matches!(name, "memory_search" | "memory_export" | "memory_item") {
+        return Ok(());
+    }
+    let mut one_note = name == "memory_item";
+    let list: Vec<Value> = match name {
+        "memory_search" => v["hits"].as_array().cloned().unwrap_or_default(),
+        "memory_export" => v["notes"].as_array().cloned().unwrap_or_default(),
+        _ => vec![v.clone()],
+    };
+    let text = |e: &Value, k: &str| e[k].as_str().unwrap_or("").to_string();
+    let mut out = Output { op: name.into(), notes: list.iter().map(|e| OutNote { key: text(e, "key"), kind: text(e, "kind"), subject: text(e, "subject"), text: text(e, "text") }).collect() };
+    chain.after(st, &mut out);
+    let kept: Vec<Value> = list.into_iter().filter_map(|mut e| {
+        let n = out.notes.iter().find(|n| n.key == text(&e, "key"))?;
+        if e.get("text").is_some() { e["text"] = Value::String(n.text.clone()) }
+        Some(e)
+    }).collect();
+    if std::mem::take(&mut one_note) {
+        match kept.into_iter().next() {
+            Some(e) => *v = e,
+            None => return Err(MemoryError("No note with that key".into())),
+        }
+    } else {
+        let n = kept.len();
+        match name {
+            "memory_search" => { v["hits"] = Value::Array(kept); v["count"] = n.into() }
+            _ => { v["notes"] = Value::Array(kept); v["count"] = n.into() }
+        }
+    }
+    Ok(())
+}
+
+/// What a call is about, found the same way `run` finds it and in the same order of validation: `None` when the call will fail
+/// its own validation first (no hook is asked about a call that cannot run). A call that touches no single note has no targets.
+fn resolve(db: &mut dyn Db, name: &str, args: &Value, scope: Option<&Scope>) -> Option<Vec<OwnedTarget>> {
+    let own = |kind: &str, subject: &str, id: &str| OwnedTarget { kind: kind.into(), subject: subject.into(), id: id.into() };
+    let narrowed = |args: &Value| -> Option<Option<Scope>> {
+        let asked = authz::parse_scope(&args["scope"]).ok()?;
+        Some(match (scope, asked) {
+            (Some(c), Some(a)) => Some(c.narrow(&a)),
+            (Some(c), None) => Some(c.clone()),
+            (None, a) => a,
+        })
+    };
+    match name {
+        "memory_search" => { text_arg(args, "query", 512).ok()?; narrowed(args)?; Some(vec![]) }
+        "memory_answer" => { text_arg(args, "question", 512).ok()?; narrowed(args)?; Some(vec![]) }
+        "memory_export" => { narrowed(args)?; Some(vec![]) }
+        "memory_item" => {
+            let key = valid_key(text_arg(args, "key", 256).ok()?).ok()?;
+            let sc = narrowed(args)?;
+            let i = store::get(db, key).ok()?.filter(|i| sc.as_ref().is_none_or(|s| s.allows(&i.subject, &i.kind)))?;
+            Some(vec![own(&i.kind, shown(&i.subject), &i.key)])
+        }
+        "memory_update" | "memory_forget" => {
+            let key = valid_key(text_arg(args, "key", 256).ok()?).ok()?;
+            if name == "memory_update" { text_arg(args, "text", MAX_NOTE).ok()?; }
+            let i = store::get(db, key).ok()?.filter(|i| scope.is_none_or(|s| s.allows(&i.subject, &i.kind)))?;
+            Some(vec![own(&i.kind, shown(&i.subject), &i.key)])
+        }
+        "memory_remember" => {
+            let now = 0;
+            let default_subject = subject_arg(&args["subject"]).ok()?.unwrap_or(OWN_SUBJECT);
+            let items: Vec<Item> = match args["notes"].as_array() {
+                Some(list) if !list.is_empty() && list.len() <= 100 => list.iter().map(|v| item(v, now, default_subject)).collect::<Result<_, _>>().ok()?,
+                Some(_) => return None,
+                None => vec![item(args, now, default_subject).ok()?],
+            };
+            if let Some(sc) = scope
+                && items.iter().any(|it| !sc.allows(it.subject, it.kind))
+            {
+                return None;
+            }
+            let mut targets: Vec<OwnedTarget> = Vec::new();
+            for it in &items {
+                let t = own(it.kind, it.subject, "");
+                if !targets.contains(&t) { targets.push(t) }
+            }
+            Some(targets)
+        }
+        _ => Some(vec![]),
+    }
+}
+
+/// One note of a `memory_remember` call, read from its arguments.
+struct Item<'a> { text: &'a str, kind: &'a str, subject: &'a str, at: i64 }
+fn item<'a>(v: &'a Value, now: i64, default_subject: &'a str) -> Result<Item<'a>, MemoryError> {
+    let text = text_arg(v, "text", MAX_NOTE)?;
+    let kind = match v["kind"].as_str() { Some(k) if !k.is_empty() => k, _ => KIND };
+    let subject = subject_arg(&v["subject"])?.unwrap_or(default_subject);
+    let at = match v["at"].as_str().filter(|a| !a.trim().is_empty()) { Some(a) => parse_at(a)?, None => now };
+    Ok(Item { text, kind, subject, at })
 }
 
 fn text_arg<'a>(args: &'a Value, name: &str, max: usize) -> Result<&'a str, MemoryError> {
@@ -479,32 +733,68 @@ fn valid_key(k: &str) -> Result<&str, MemoryError> {
 }
 
 /// The best `limit` notes for `q`: keyword, plus the vector leg when an embedding model is set.
-pub(crate) fn find(db: &mut dyn Db, models: &mut Models, cfg: &Config, q: &str, limit: usize) -> Result<store::Found, MemoryError> {
+pub(crate) fn find(db: &mut dyn Db, models: &mut Models, cfg: &Config, q: &str, limit: usize, scope: Option<&Scope>) -> Result<store::Found, MemoryError> {
     match models.embed.as_mut() {
-        Some(e) if cfg.vectors => store::search_embedded(db, cfg, q, Some(&mut **e), &[SECTION], limit),
-        _ => store::search(db, cfg, q, None, &[SECTION], limit),
+        Some(e) if cfg.vectors => store::search_embedded_scoped(db, cfg, q, Some(&mut **e), &[SECTION], limit, scope),
+        _ => store::search_scoped(db, cfg, q, None, &[SECTION], limit, scope),
     }
 }
 
-fn run(db: &mut dyn Db, env: &dyn Env, name: &str, args: &Value, models: &mut Models, after: &mut After) -> Result<Value, MemoryError> {
+/// The subject of a note as it is shown: a note stored without one is the person's own.
+fn shown(subject: &str) -> &str {
+    if subject.is_empty() { OWN_SUBJECT } else { subject }
+}
+/// A note's subject by id, for the hits of a search (the search itself carries none).
+fn subjects_of(db: &mut dyn Db, ids: &[i64]) -> Result<Vec<(i64, String)>, MemoryError> {
+    if ids.is_empty() { return Ok(Vec::new()) }
+    let list: Vec<String> = ids.iter().map(i64::to_string).collect();
+    let rows = db.query(&format!("SELECT id, subject FROM smriti_mem_item WHERE id IN ({})", list.join(",")), &[])?;
+    Ok(rows.iter().filter_map(|r| Some((r.first()?.int()?, r.get(1)?.text()?.to_string()))).collect())
+}
+/// A subject given by the caller: lowercase letters, digits, `.`, `-`, `_`, up to 64.
+fn subject_arg(v: &Value) -> Result<Option<&str>, MemoryError> {
+    match v.as_str() {
+        None if v.is_null() => Ok(None),
+        Some("") => Ok(None),
+        Some(s) if smriti_memory::links::valid_node(s) => Ok(Some(s)),
+        _ => Err(MemoryError("subject must be lowercase letters, digits, '.', '-' or '_', at most 64 characters".into())),
+    }
+}
+
+fn run(db: &mut dyn Db, env: &dyn Env, name: &str, args: &Value, models: &mut Models, after: &mut After, gate: &mut Gate) -> Result<Value, MemoryError> {
     let cfg = config(models);
     let now = env.now_ms();
+    // Tools whose results carry no subject (the brain's pages, facts and people), and the ones that rewrite or destroy everything,
+    // cannot be limited to a scope: a connection with a scope does not get them.
+    if scope_forbidden(name) && gate.scope.is_some() {
+        return Err(forbidden(name));
+    }
     match name {
         "memory_search" => {
             let q = text_arg(args, "query", 512)?;
             let limit = args["limit"].as_u64().map_or(5, |n| n as usize).clamp(1, MAX_LIMIT);
-            let found = find(db, models, &cfg, q, limit)?;
+            let scope = gate.effective(args)?;
+            let found = find(db, models, &cfg, q, limit, scope.as_ref())?;
             // Vectors of another model are stored, or the model failed: ask the host to check (it does nothing if all is well).
             if models.embed.is_some() && matches!(found.vector, store::VectorLeg::Failed) { after.backfill = true }
+            let ids: Vec<i64> = found.hits.iter().map(|h| h.id).collect();
+            let subjects = subjects_of(db, &ids)?;
             let hits: Vec<Value> = found.hits.iter().map(|h| {
                 let (text, truncated) = cap(&h.body);
-                json!({"key":h.key,"text":text,"truncated":truncated,"kind":h.kind,"at_ms":h.valid_from_ms,"score":h.score})
+                let subject = subjects.iter().find(|s| s.0 == h.id).map_or(OWN_SUBJECT, |s| shown(&s.1));
+                json!({"key":h.key,"text":text,"truncated":truncated,"kind":h.kind,"subject":subject,"at_ms":h.valid_from_ms,"score":h.score})
             }).collect();
             Ok(json!({"count":hits.len(),"vector":format!("{:?}", found.vector).to_lowercase(),"hits":hits}))
         }
         "memory_answer" => {
             let q = text_arg(args, "question", 512)?;
-            let prepared = answer::prepare(db, models, q, now)?;
+            let scope = gate.effective(args)?;
+            let prepared = {
+                let active = gate.active();
+                let mut allow = |t: &Target| gate.allow_note("memory_answer", t);
+                let filter: Option<&mut dyn FnMut(&Target) -> bool> = if active { Some(&mut allow) } else { None };
+                answer::prepare_with(db, models, q, now, scope.as_ref(), filter)?
+            };
             if prepared.notes.is_empty() {
                 return Ok(answer::not_recorded("no note matches the question"));
             }
@@ -595,20 +885,26 @@ fn run(db: &mut dyn Db, env: &dyn Env, name: &str, args: &Value, models: &mut Mo
         }
         "memory_item" => {
             let key = valid_key(text_arg(args, "key", 256)?)?;
-            let Some(i) = store::get(db, key)? else { return Err(MemoryError("No note with that key".into())) };
+            let scope = gate.effective(args)?;
+            let i = store::get(db, key)?.filter(|i| scope.as_ref().is_none_or(|s| s.allows(&i.subject, &i.kind)));
+            let Some(i) = i else { return Err(MemoryError("No note with that key".into())) };
             let (text, truncated) = cap(&i.body);
-            Ok(json!({"key":i.key,"text":text,"truncated":truncated,"kind":i.kind,"state":state(i.state),"at_ms":i.valid_from_ms,
+            Ok(json!({"key":i.key,"text":text,"truncated":truncated,"kind":i.kind,"subject":shown(&i.subject),"state":state(i.state),"at_ms":i.valid_from_ms,
                 "replaced_at_ms":i.valid_to_ms,"replaced_by":i.superseded_by}))
         }
         "memory_export" => {
             let after_id = args["after"].as_i64().unwrap_or(0).max(0);
             let limit = args["limit"].as_u64().map_or(MAX_PAGE, |n| n as usize).clamp(1, MAX_PAGE);
-            let rows = db.query("SELECT id, key, kind, body, valid_from_ms, valid_to_ms, state, superseded_by FROM smriti_mem_item WHERE id > ? AND state != 2 ORDER BY id LIMIT ?",
-                &[Sql::Int(after_id), Sql::Int(limit as i64)])?;
+            let scope = gate.effective(args)?;
+            // The scope is part of the query: a note outside it is not read, not counted and takes no place in the page.
+            let (clause, mut params) = scope.as_ref().map_or_else(Default::default, Scope::clause);
+            params.insert(0, Sql::Int(after_id));
+            params.push(Sql::Int(limit as i64));
+            let rows = db.query(&format!("SELECT i.id, i.key, i.kind, i.body, i.valid_from_ms, i.valid_to_ms, i.state, i.superseded_by, i.subject FROM smriti_mem_item i WHERE i.id > ? AND i.state != 2{clause} ORDER BY i.id LIMIT ?"), &params)?;
             let mut next = None;
             let notes: Vec<Value> = rows.iter().map(|r| {
                 next = r[0].int();
-                json!({"key":r[1].text(),"kind":r[2].text(),"text":r[3].text(),"at_ms":r[4].int(),"replaced_at_ms":r[5].int(),
+                json!({"key":r[1].text(),"kind":r[2].text(),"subject":shown(r[8].text().unwrap_or("")),"text":r[3].text(),"at_ms":r[4].int(),"replaced_at_ms":r[5].int(),
                     "state":if r[6].int() == Some(1) {"replaced"} else {"live"},"replaced_by":r[7].text()})
             }).collect();
             let more = notes.len() == limit;
@@ -616,19 +912,19 @@ fn run(db: &mut dyn Db, env: &dyn Env, name: &str, args: &Value, models: &mut Mo
         }
         "memory_remember" => {
             // One note (`text`) or many (`notes`): the texts are embedded together in one request, then each is written.
-            struct Item<'a> { text: &'a str, kind: &'a str, at: i64 }
-            fn item<'a>(v: &'a Value, now: i64) -> Result<Item<'a>, MemoryError> {
-                let text = text_arg(v, "text", MAX_NOTE)?;
-                let kind = match v["kind"].as_str() { Some(k) if !k.is_empty() => k, _ => KIND };
-                let at = match v["at"].as_str().filter(|a| !a.trim().is_empty()) { Some(a) => parse_at(a)?, None => now };
-                Ok(Item { text, kind, at })
-            }
+            // `subject` names whose note it is (default: the person's own, "me"); on `notes` it is the default for every note.
+            let default_subject = subject_arg(&args["subject"])?.unwrap_or(OWN_SUBJECT);
             let many = args["notes"].as_array();
             let items: Vec<Item> = match many {
-                Some(list) if !list.is_empty() && list.len() <= 100 => list.iter().map(|v| item(v, now)).collect::<Result<_, _>>()?,
+                Some(list) if !list.is_empty() && list.len() <= 100 => list.iter().map(|v| item(v, now, default_subject)).collect::<Result<_, _>>()?,
                 Some(_) => return Err(MemoryError("notes holds 1 to 100 notes".into())),
-                None => vec![item(args, now)?],
+                None => vec![item(args, now, default_subject)?],
             };
+            if let Some(sc) = &gate.scope {
+                if let Some(it) = items.iter().find(|it| !sc.allows(it.subject, it.kind)) {
+                    return Err(MemoryError(format!("Not allowed: this connection may not write a note of kind {} for {}", it.kind, it.subject)));
+                }
+            }
             let asked = models.embed.is_some();
             let vectors: Vec<Option<(String, Vec<f32>)>> = match models.embed.as_mut() {
                 Some(e) => {
@@ -644,7 +940,7 @@ fn run(db: &mut dyn Db, env: &dyn Env, name: &str, args: &Value, models: &mut Mo
             let (mut stored, mut with_vector) = (0, 0);
             for (it, emb) in items.iter().zip(&vectors) {
                 let key = format!("n/{now:x}-{}", hex(env, 6));
-                let note = Note { key: &key, subject: "", section: SECTION, kind: it.kind, body: it.text, at_ms: it.at };
+                let note = Note { key: &key, subject: it.subject, section: SECTION, kind: it.kind, body: it.text, at_ms: it.at };
                 let w = match store::write(db, &cfg, note, emb.as_ref().map(|(m, v)| (m.as_str(), v.as_slice()))) {
                     // Vectors of another model are stored: keep the note keyword-only until the re-embed job runs.
                     Err(e) if emb.is_some() && is_model_mismatch(&e) => { after.backfill = true; store::write(db, &cfg, note, None)? }
@@ -662,12 +958,12 @@ fn run(db: &mut dyn Db, env: &dyn Env, name: &str, args: &Value, models: &mut Mo
         "memory_update" => {
             let key = valid_key(text_arg(args, "key", 256)?)?;
             let text = text_arg(args, "text", MAX_NOTE)?;
-            let old = store::get(db, key)?.ok_or_else(|| MemoryError("No note with that key".into()))?;
+            let old = store::get(db, key)?.filter(|i| gate.scope.as_ref().is_none_or(|s| s.allows(&i.subject, &i.kind))).ok_or_else(|| MemoryError("No note with that key".into()))?;
             if old.state != State::Live {
                 return Err(MemoryError("Only a live note can be updated (it was replaced or forgotten)".into()));
             }
             let new_key = format!("{}:v{}", base_key(key), version_of(key) + 1);
-            let note = Note { key: &new_key, subject: "", section: SECTION, kind: &old.kind, body: text, at_ms: now };
+            let note = Note { key: &new_key, subject: &old.subject, section: SECTION, kind: &old.kind, body: text, at_ms: now };
             let asked = models.embed.is_some();
             let emb = embed_doc(models, text);
             let v = emb.as_ref().map(|(m, v)| (m.as_str(), v.as_slice()));
@@ -683,6 +979,11 @@ fn run(db: &mut dyn Db, env: &dyn Env, name: &str, args: &Value, models: &mut Mo
         "memory_forget" => {
             let key = valid_key(text_arg(args, "key", 256)?)?;
             let base = base_key(key).to_string();
+            match store::get(db, key)?.filter(|i| gate.scope.as_ref().is_none_or(|s| s.allows(&i.subject, &i.kind))) {
+                Some(_) => {}
+                None if gate.active() => return Err(MemoryError("No note with that key".into())),
+                None => {}
+            }
             // Every version of the note shares the chain base; read by key range (indexed), at most 200 versions.
             let rows = db.query("SELECT key FROM smriti_mem_item WHERE key >= ?1 AND key < ?1 || char(127) LIMIT 400", &[Sql::Text(base.clone())])?;
             let chain: Vec<String> = rows.iter().filter_map(|r| r[0].text()).filter(|k| base_key(k) == base).map(String::from).collect();
