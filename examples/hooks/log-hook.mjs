@@ -13,7 +13,7 @@ const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+/g;
 const mask = (s) => (typeof s === "string" ? s.replace(EMAIL, "[email]") : s);
 
 function log(path, b, extra) {
-  const line = JSON.stringify({ hook: NAME, stage: path, request_id: b.request_id, principal: b.principal, op: typeof b.op === "string" ? b.op : b.op?.name, ...extra });
+  const line = JSON.stringify({ hook: NAME, stage: path, request_id: b.request_id, principal: b.principal, client: b.client, op: typeof b.op === "string" ? b.op : b.op?.name, ...extra });
   console.log(line);
   if (process.env.LOG_FILE) fs.appendFileSync(process.env.LOG_FILE, line + "\n");
 }

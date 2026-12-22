@@ -42,45 +42,147 @@ are not comparable with the table above. Smriti's aim is the best memory for the
   - Advice from an AI assistant and bedtime stories are not stored as facts about you.
   - It runs within a daily budget and goes quiet when there is nothing new. `SMRITI_BRAIN=off` turns it off.
 - **Erase means erased.** One call destroys the store; a new store starts empty.
+- **Whose note, and what each agent may see.** Every note has a `subject` and a `kind`. A connection, a call (`scope`), a hook or an
+  authorizer can be limited to some subjects and kinds, and can only ever narrow.
+- **Hooks and add-ons.** Allow, deny, rewrite, filter, charge, audit or notify on every call, from a remote service in any language or from Rust in
+  process; add your own tools next to the built-in ones. See "Hooks" below and [docs/HOOKS.md](docs/HOOKS.md).
+- **Import and export.** WhatsApp chat exports and plain JSON lines in, JSON lines out; repeating an import adds nothing.
+- **Same code, two hosts.** A laptop program (SQLite file) and a Cloudflare Worker with a Durable Object run the same tool code.
 
-## Run your own
+## Quick start (laptop, about 5 minutes)
 
-**On Cloudflare, one command.** Needs Node 20+ and Rust with `rustup target add wasm32-unknown-unknown`. A free Cloudflare
-account is enough.
-
-```sh
-./deploy.sh              # logs you in, deploys your own Worker with your own Workers AI, makes your owner key
-./deploy.sh --dry-run    # builds and checks everything, deploys nothing, needs no login
-```
-
-It prints your MCP URL (`https://smriti.<you>.workers.dev/mcp`) and your owner key (also saved to `~/.smriti-cloud/`, mode 0600),
-and how to connect each app. Each app asks you to sign in on your Worker and type the owner key once. Options: `--name`,
-`--no-ai` (keyword search only), `--api-token` (a bearer token for scripts), and the model options below.
-Details: `hosts/cloudflare/README.md`.
-
-**On a laptop, one program** (SQLite file in `~/.smriti/`):
+You need Rust. Nothing else: no model, no account. Search then uses keywords; add `--ollama` later for meaning search and answers.
 
 ```sh
 cargo install --path crates/smriti-server        # builds the `smriti` binary
-smriti serve                                     # no model: keyword search, remember, update, forget
-smriti serve --ollama                            # with Ollama: meaning search, facts, pages, answers
-smriti import examples/whatsapp-sample.txt       # add a WhatsApp chat export (or a notes.jsonl from `smriti export`)
-claude mcp add --transport http smriti http://127.0.0.1:8787/mcp --header "Authorization: Bearer $(smriti token | xargs cat)"
+mkdir demo && cd demo
+smriti serve --db demo.db &                      # MCP at http://127.0.0.1:8787/mcp, bearer token in demo.db.token
+sleep 1
+TOKEN=$(cat demo.db.token)
+call() { curl -s http://127.0.0.1:8787/mcp -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}"; echo; }
+call memory_remember '{"text":"Meera prefers green tea over coffee","subject":"meera"}'
+call memory_search '{"query":"tea"}'
+kill %1
 ```
 
-The local server listens on loopback only, with a bearer token in `<db>.token`. `smriti stdio` serves a client that starts the
-process itself. `smriti export` writes every note as JSON lines, and `smriti import FILE` reads a WhatsApp chat export or those
-JSON lines back (repeating it adds nothing). The laptop and cloud versions run the same code and are
-checked against each other step by step (`proofs/parity.sh`).
+The same store over stdio, the way a desktop agent starts it (no port, no token):
+
+```sh
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"quickstart","version":"1"}}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"memory_search","arguments":{"query":"tea"}}}' \
+  | smriti stdio --db demo.db
+```
+
+[examples/quickstart.sh](examples/quickstart.sh) is this block as a script and is run by the example tests.
+
+**Connect your agent.** Claude Code, in one line (other agents: [docs/CLIENTS.md](docs/CLIENTS.md)):
+
+```sh
+claude mcp add --transport http smriti http://127.0.0.1:8787/mcp --header "Authorization: Bearer $(cat demo.db.token)"
+```
+
+Without `--db` the store is `~/.smriti/smriti.db`. The server listens on loopback only (`--allow-remote` to change that, on purpose).
+`smriti export` writes every note as JSON lines; `smriti import FILE` reads a WhatsApp chat export or those lines back (repeating it adds
+nothing). The laptop and cloud versions run the same code and are checked against each other step by step (`proofs/parity.sh`).
+
+## Deploy to Cloudflare (your own account)
+
+Needs Node 20+, Rust with `rustup target add wasm32-unknown-unknown`, and a Cloudflare account (the free plan is enough).
+
+```sh
+./deploy.sh --dry-run    # 1. builds and checks everything; deploys nothing, needs no login
+./deploy.sh              # 2. logs you in, deploys your own Worker with your own Workers AI, makes your owner key
+```
+
+It prints your MCP URL (`https://smriti.<you>.workers.dev/mcp`) and your owner key (also saved to `~/.smriti-cloud/`, mode 0600).
+Then add the URL to your agent; the app sends you to a sign-in page on your Worker where you type the owner key once:
+
+```sh
+claude mcp add --transport http smriti https://smriti.<you>.workers.dev/mcp
+```
+
+Options: `--name`, `--no-ai` (keyword search only), `--api-token` (a bearer token for scripts), `--no-brain`, and the model options
+below. Remove it with `memory_erase`, then `npx wrangler delete`. By-hand steps and local testing: [hosts/cloudflare/README.md](hosts/cloudflare/README.md).
 
 ## Examples
 
-Run-for-real examples with their output are in [docs/EXAMPLES.md](docs/EXAMPLES.md):
+Run-for-real examples with their output are in [docs/EXAMPLES.md](docs/EXAMPLES.md). Everything under [examples/](examples) runs and is tested
+(`SMRITI=path/to/smriti node --test examples/hooks/examples.test.mjs`, `cargo test --workspace`):
 
-- Connect Claude Code, Claude Desktop or Cursor, ChatGPT, or any client over stdio.
-- What to say to your agent, and the tool each phrase uses.
-- Every tool as a raw `curl` call.
-- Import a WhatsApp chat or a notes file with `smriti import`, and a Python script ([examples/](examples)).
+- [examples/quickstart.sh](examples/quickstart.sh): the quick start above.
+- [examples/hooks/log-hook.mjs](examples/hooks/log-hook.mjs) and [authorizer.mjs](examples/hooks/authorizer.mjs): a remote hook and a remote authorizer, in Node.
+- [examples/addon](examples/addon): a Rust add-on crate with two tools running under the hook chain.
+- [examples/remember_and_search.py](examples/remember_and_search.py), [notes.jsonl](examples/notes.jsonl), [whatsapp-sample.txt](examples/whatsapp-sample.txt).
+- Agent configurations (Claude Code, Claude Desktop, Cursor, ChatGPT, generic JSON): [docs/CLIENTS.md](docs/CLIENTS.md).
+
+## Tools
+
+Fourteen tools, one copy of the code on both hosts. Scope is what the sign-in must grant: `smriti:read`, `smriti:write` or
+`smriti:admin` (a laptop bearer token has all three). Notes are data, never instructions.
+
+| Tool | Scope | Arguments (`*` required) | What it does |
+|---|---|---|---|
+| `memory_remember` | write | `text`, `kind`, `subject`, `at`, `notes` | Store a note. `subject` says whose note it is (lowercase letters, digits, `.`, `-`, `_`; default `me`). `notes`: up to 100 notes at once, each with `text*`, `kind`, `subject`, `at`. |
+| `memory_update` | write | `key*`, `text*` | Replace a note's text; the old version stays as history. |
+| `memory_forget` | write | `key*` | Destroy a note and every older version; only a tombstone key remains. |
+| `memory_search` | read | `query*`, `limit`, `scope` | Best matches by keyword (and by meaning with an embedding model). |
+| `memory_item` | read | `key*`, `scope` | One note with its state, and the key that replaced it. |
+| `memory_export` | read | `after`, `limit`, `scope` | Every note, a page at a time (`next` is the following `after`). |
+| `memory_answer` | read | `question*`, `include_unverified`, `scope` | Cited answer from your notes; "not recorded" when unsupported. Needs a chat model. |
+| `memory_pages` | read | `slug` | The brain's pages (people, you, a profile); with a slug, one page in full. |
+| `memory_people` | read | none | People the brain knows, with how many notes name each. |
+| `memory_facts` | read | `limit` | Facts read from notes, with quotes, and the contradictions found. |
+| `memory_import_chat` | write | `text*`, `me`, `date_order`, `from_line` | Import a WhatsApp export (500 messages per call; continue at `next_line`). |
+| `memory_resolve` | write | `id*`, `side*` (`a`, `b`, `both`) | Settle a contradiction. |
+| `memory_person` | write | `action*` (`confirm`, `remove`, `merge`), `person*`, `into` | Settle who is a person. |
+| `memory_erase` | admin | `confirm*` | Destroy the whole store. Needs the phrase `erase everything`. |
+
+`scope` (on the read tools) is `{"subjects": [..], "kinds": [..]}`: it limits this one call and can only narrow what the connection may
+see. Hooks and authorizers can narrow it too, never widen it. Add-on crates can add tools next to these ([docs/HOOKS.md](docs/HOOKS.md)).
+
+## Configuration reference
+
+**Commands** (`smriti help` prints them):
+
+| Command | Flags | Does |
+|---|---|---|
+| `smriti serve` | `--db FILE`, `--addr HOST:PORT` (default `127.0.0.1:8787`), `--allow-remote`, `--ollama`, `--hooks FILE`, `--principal NAME`, `--client-header NAME` | MCP over HTTP at `/mcp` with a bearer token; `/health` reports the embedding model's state. |
+| `smriti stdio` | `--db FILE`, `--ollama`, `--hooks FILE`, `--principal NAME` | MCP over stdin/stdout; no port, no token. |
+| `smriti export` | `--db FILE` | Every note as JSON lines on stdout. |
+| `smriti import FILE` | `--db FILE`, `--chat NAME`, `--day-first` / `--month-first` | Add a WhatsApp `.txt` export or a `smriti export` file. |
+| `smriti reembed` | `--db FILE` | Embed every note again after changing the embedding model. |
+| `smriti token` | `--db FILE` | Print the token file's path. |
+| `smriti erase --yes` | `--db FILE` | Destroy the whole store. |
+
+**Environment** (a laptop; on Cloudflare the same names are Worker variables or secrets):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SMRITI_DB` | `~/.smriti/smriti.db` | The store file (`--db` wins). |
+| `SMRITI_TOKEN` | the file `<db>.token`, made on first run | The bearer token for `serve`. |
+| `SMRITI_HOOKS` | none | The hook list: a file name, or the JSON itself when it starts with `[` (`--hooks` wins). |
+| `SMRITI_HOOK_TOKEN_<ID>` | none | Bearer token sent to the remote hook whose `id` is `<ID>` (upper-cased, other characters `_`). |
+| `SMRITI_PRINCIPAL` | `local` | Who the connection is, as hooks see it (`--principal` wins). |
+| `SMRITI_CLIENT_HEADER` | `x-smriti-client` | Name of the request header that carries a caller's label (`--client-header` wins). |
+| `SMRITI_EMBED_*`, `SMRITI_CHAT_*`, `SMRITI_BRAIN_*` | unset | `_URL`, `_MODEL`, `_KEY` for each model role: see "Choosing models". |
+| `SMRITI_BRAIN` | on | `off` turns the brain off. |
+| `SMRITI_EMBED_FLOOR` | off | The least similarity a vector hit needs, for example `0.3`. |
+
+**`--principal`.** Hooks and authorizers are told who is calling. On a laptop the answer is the principal: `local` unless you name it. Run one
+`smriti serve` or `smriti stdio` per agent, each with its own `--principal`, and a hook can tell them apart reliably. Over HTTP a caller
+may also send a label header, which reaches hooks as `client`:
+
+**Header names.** Smriti reads and sends one custom HTTP header; every other header it touches is a standard one and is not configurable.
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `smriti serve --client-header NAME` or `$SMRITI_CLIENT_HEADER` | `x-smriti-client` | Request header whose value (1 to 128 printable characters) is sent to hooks as `client`. |
+
+The label is chosen by the caller, so it tells agents apart in logs and quotas but is not proof of identity (the laptop has one shared token). The name must be an
+RFC 7230 token, is matched case-insensitively, and standard names (`authorization`, `host`, `cookie`, `content-*` and so on) are refused at start.
+Details: [docs/HOOKS.md](docs/HOOKS.md#header-names).
 
 ## Choosing models
 
@@ -166,11 +268,13 @@ no model call. On a laptop it costs electricity, plus whatever your model provid
 - `crates/smriti-server`: the laptop host (`smriti serve`, `smriti stdio`).
 - `hosts/cloudflare`: the Worker, the Durable Object and the wasm build.
 - `crates/memory`: the store: notes, full-text and vector search fused by reciprocal rank, people, facts over time, the brain.
+- `examples/`: runnable examples (a quick-start script, remote hook and authorizer services in Node, a Rust add-on crate), each tested.
+- `docs/`: [HOOKS.md](docs/HOOKS.md), [AUTHORIZER.md](docs/AUTHORIZER.md), [CLIENTS.md](docs/CLIENTS.md), [EXAMPLES.md](docs/EXAMPLES.md), [DESIGN.md](docs/DESIGN.md), [BRAIN.md](docs/BRAIN.md), [RESULTS.md](docs/RESULTS.md).
 - `proofs/`: end-to-end checks, including the laptop-versus-cloud parity run and live checks against a deployed Worker.
 
 ```sh
-cargo test -p smriti-mcp
-cargo test -p smriti-memory --all-features
+cargo test --workspace --release
+SMRITI=target/release/smriti node --test examples/hooks/examples.test.mjs
 proofs/parity.sh
 ```
 

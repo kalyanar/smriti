@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **Documentation and examples only.** README: a quick start that runs as written (`smriti serve` and `smriti stdio`), Cloudflare deploy steps, the tool list
+  with every argument, and a configuration reference (commands, flags, environment, "Header names", `--principal`). `docs/HOOKS.md` opens with four worked
+  examples (remote hook, remote authorizer, add-on crate, telling agents apart). New `docs/CLIENTS.md` (generic MCP JSON for stdio and HTTP, Claude Code,
+  Claude Desktop, Cursor, hosted agents). New `examples/addon` (a Rust add-on crate, a workspace member with tests), `examples/quickstart.sh` and
+  `examples/hooks/examples.test.mjs` (`node --test`, runs the hook and authorizer services and the client configs against a real `smriti`).
+  `examples/hooks/log-hook.mjs` also logs `client`. `docs/SPEC-DEPLOY.md` and `docs/DESIGN.md` brought up to 0.5.x. No change to the program.
+
 ## 0.5.2
 
 - **Fix: `subject` was missing from `memory_remember`'s input schema** (the handler always accepted it), so agents never passed it. It is now in the

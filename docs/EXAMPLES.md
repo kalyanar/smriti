@@ -22,7 +22,7 @@ claude mcp add --transport http smriti http://127.0.0.1:8787/mcp --header "Autho
 starts `smriti stdio` itself, so there is no port and no token:
 
 ```json
-{ "mcpServers": { "smriti": { "command": "smriti", "args": ["stdio", "--db", "/home/you/.smriti/smriti.db"] } } }
+{ "mcpServers": { "smriti": { "command": "smriti", "args": ["stdio", "--db", "/path/to/smriti.db"] } } }
 ```
 
 **ChatGPT and other apps that take a URL.** Deploy your own Worker (`./deploy.sh`), then add

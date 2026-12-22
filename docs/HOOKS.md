@@ -7,6 +7,87 @@ value can authorize, rewrite, filter, charge, audit and notify. The old [authori
 
 With an empty list nothing here runs and every tool behaves exactly as before.
 
+## Worked examples
+
+Four things you can do in 15 minutes. Each one is run by a test (`node --test examples/hooks/examples.test.mjs`, `cargo test -p smriti-addon-example`).
+The commands assume `smriti` is on your PATH and you are in the repository root.
+
+### 1. A remote hook service (Node)
+
+[examples/hooks/log-hook.mjs](../examples/hooks/log-hook.mjs) is 40 lines with no packages. It implements `/before`, `/after`, `/done` and `/error`,
+writes one JSON line per call (with the `principal` and `client` Smriti sent), masks e-mail addresses in what is stored (by returning changed `args` from
+`/before`) and denies `memory_forget` (a `200` with `"verdict": "deny"`). The whole of the idea is one route:
+
+```js
+"/before": (b) => {
+  if (b.op.name === "memory_forget") return { verdict: "deny", reason: "not allowed here" };
+  const args = { ...b.op.args };
+  if (typeof args.text === "string") args.text = args.text.replace(EMAIL, "[email]");
+  return { verdict: "allow", args };            // args replaces the call's arguments; the tool checks them again
+},
+```
+
+```sh
+node examples/hooks/log-hook.mjs 8797 &                                  # the hook service
+echo '[{"id":"log","url":"http://127.0.0.1:8797"}]' > hooks.json
+smriti serve --db demo.db --hooks hooks.json &                           # every call now passes through it
+node examples/hooks/scenario.mjs http://127.0.0.1:8787/mcp "$(cat demo.db.token)"    # remember, search, item, answer, forget (denied)
+```
+
+Any language works: the contract is plain JSON over HTTP (see "Remote hook contract" below, and the fixture [hook-contract.json](hook-contract.json)).
+Keep `/done` idempotent on `request_id`; a hook that is down refuses the call unless its entry says `"failure": "open"`.
+
+### 2. A remote authorizer service
+
+[examples/hooks/authorizer.mjs](../examples/hooks/authorizer.mjs) answers the four authorizer calls: `/scope` (this connection may only see subject `ana`),
+`/check` (nobody may store a note of kind `secret`), `/filter` (which notes `memory_answer` may use) and `/settle` (the call is over: `effect` or `no_effect`;
+release anything you charged). The shapes are in [AUTHORIZER.md](AUTHORIZER.md).
+
+```sh
+node examples/hooks/authorizer.mjs 8799 &
+echo '[{"id":"authz","kind":"authorizer","url":"http://127.0.0.1:8799"}]' > hooks.json
+smriti serve --db demo.db --hooks hooks.json &
+```
+
+Writing a note for subject `bob` or of kind `secret` now answers `Not allowed: ...`; searches only see `ana`'s notes. An authorizer is always fail-closed.
+
+### 3. An add-on crate (Rust)
+
+[examples/addon](../examples/addon) is a crate that adds two tools, `journal_add` (a write) and `journal_list` (a read), with a table of its own. It implements
+`AddOn` (`tools()` lists them, `call()` runs one) and the host passes it to `handle_hooked_addon`, which sends every call through `Chain::run_op`:
+
+```rust
+let mut addon = smriti_addon_example::Journal;
+smriti_addon_example::install(&mut db)?;                          // creates the table, once
+let mut chain = Chain::new("local");
+chain.push(&mut my_hook);                                         // the same hooks as for the built-in tools
+let (reply, _) = handle_hooked_addon(&mut db, &env, &mut Access::open(Scopes::ALL), &mut chain, Some(&mut addon), body, &mut models);
+```
+
+[examples/addon/tests/journal.rs](../examples/addon/tests/journal.rs) shows what the chain gives an add-on tool for free: a read-only sign-in does not see
+`journal_add`; a hook can rewrite the text before it is stored, deny the call, trim `journal_list` notes in `after`, and an `in_txn` error rolls the add-on's
+row back with the write. Without the `AddOn` trait, call `chain.run_op(&mut db, &env, OpDesc::new("journal_add", OpKind::Write, args), |tx, op| ...)` directly.
+The test suite builds and runs this crate with the rest of the workspace.
+
+### 4. Telling agents apart
+
+Hooks always get a `principal`, and over HTTP an optional `client`.
+
+- **One process per agent (reliable).** Each agent gets its own `smriti serve` (own port; give each its own `--db` unless you want them to share notes through one file) or `smriti stdio`, started with
+  `--principal NAME`. A hook that sees `"principal": "claude-code"` knows which process called, because the agent can only reach its own.
+
+  ```sh
+  smriti serve --db claude.db --addr 127.0.0.1:8787 --principal claude-code --hooks hooks.json &
+  smriti serve --db cursor.db --addr 127.0.0.1:8788 --principal cursor      --hooks hooks.json &
+  ```
+  In a stdio config, put it in the arguments: `"args": ["stdio", "--db", "...", "--principal", "cursor"]` (see [CLIENTS.md](CLIENTS.md)).
+- **A label per request (convenient).** One server, and each agent sends the header `x-smriti-client: NAME` (most MCP clients can add headers). The hook
+  sees `"client": "NAME"`. The laptop has one shared token, so this is a label the caller chooses, not proof; use it for logs, quotas and routing.
+  Rename the header with `--client-header` (see "Header names").
+- **On Cloudflare** `client` is the OAuth client id of the connected app, issued by the sign-in, so it cannot be chosen by the caller.
+
+[log-hook.mjs](../examples/hooks/log-hook.mjs) prints both fields, so you can watch them: `{"stage":"before","principal":"cursor","client":"agent-a",...}`.
+
 ## The trait
 
 ```rust

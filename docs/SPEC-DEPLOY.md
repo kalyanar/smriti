@@ -62,16 +62,16 @@ note is ever executed.
 
 | Tool | Scope | What |
 |---|---|---|
-| `memory_search {query, limit?}` | read | BM25 keyword search over live notes (limit at most 10). No vectors unless a host adds an embedder |
-| `memory_item {key}` | read | one note by key, with its state and whether it was replaced |
-| `memory_export {after?, limit?}` | read | notes in id order, a page at a time (cursor `after`; at most 200); live and replaced, never forgotten |
-| `memory_answer {question}` | read | one chat-model call over the best 6 notes; the answer must name the notes it rests on and may state no number they lack, else the result is `recorded:false` (not a guess). No note matches: no model call. Needs the chat role |
-| `memory_remember {text, kind?}` | write | one note; returns its key. No model call at write time |
+| `memory_search {query, limit?, scope?}` | read | BM25 keyword search over live notes (limit at most 10). No vectors unless a host adds an embedder |
+| `memory_item {key, scope?}` | read | one note by key, with its state and whether it was replaced |
+| `memory_export {after?, limit?, scope?}` | read | notes in id order, a page at a time (cursor `after`; at most 200); live and replaced, never forgotten |
+| `memory_answer {question, include_unverified?, scope?}` | read | one chat-model call over the best 6 notes; the answer must name the notes it rests on and may state no number they lack, else the result is `recorded:false` (not a guess). No note matches: no model call. Needs the chat role |
+| `memory_remember {text, kind?, subject?, at?, notes?}` | write | one note (or up to 100 as `notes`); returns its key. `subject` says whose note it is. No model call at write time |
 | `memory_update {key, text}` | write | replaces a note (old version kept as history under the same chain, `<key>:vN` for the new) |
 | `memory_forget {key}` | write | forgets the note and every older version of it: bodies emptied, out of the index, key kept as a tombstone |
 | `memory_erase {confirm}` | admin | destroys the whole store; `confirm` must be `erase everything`; see section 5 |
 
-Also served (see `tools/list` for the schemas): `memory_facts`, `memory_pages`, `memory_people`, `memory_person`, `memory_resolve`, `memory_import_chat`.
+The README lists every argument. Also served (see `tools/list` for the schemas): `memory_facts`, `memory_pages`, `memory_people`, `memory_person`, `memory_resolve`, `memory_import_chat`.
 
 `tools/list` shows a client only the tools its scopes allow. Not here: per-client grants and a same-client rule.
 One person owns one store; every authorised client may change any note.
@@ -125,9 +125,9 @@ Chat import (BRAIN.md) is a tool the person's agent or an HTTP upload calls
 (`memory_import_chat`, `POST /import`): the export is parsed, messages become events and people, a job row is queued and
 the host's alarm or task runs the enrichment cycle.
 
-**Status.** Built in this lane: the no-model level only (section 2 tools, both hosts). Specified, not built:
-the model roles, the alarm and task runners, `memory_answer`, chat import. Each needs its own proof (a model call
-cannot be proved without a model endpoint; a local OpenAI-compatible stub proves the wiring, not quality).
+**Status (0.5).** Built and on both hosts: the tools above, the three model roles (embed, chat, brain) with their per-role URL, model and key,
+the brain, `memory_answer` with its number check, chat import, and the hook chain. The roles' proofs are in `proofs/` and `docs/RESULTS.md`; a model
+call is only as good as the model you point it at (a local stub proves the wiring, not quality).
 
 ## 5. Erase and export
 

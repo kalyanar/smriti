@@ -1,0 +1,15 @@
+[package]
+name = "smriti-addon-example"
+version = "0.5.2"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+description = "Example: an add-on crate that adds a small journal to Smriti, run under the hook chain (docs/HOOKS.md)"
+
+[dependencies]
+smriti-mcp = { path = "../../crates/smriti-mcp" }
+smriti-memory = { path = "../../crates/memory", default-features = false, features = ["notes"] }
+serde_json = "1"
+
+[dev-dependencies]
+smriti-memory = { path = "../../crates/memory", default-features = false, features = ["notes", "native"] }

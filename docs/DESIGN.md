@@ -31,4 +31,16 @@ JSON-RPC message -> plan (which calls, which targets) -> for each call:
   vector until the object's backfill embeds the new text. The laptop server has none of these limits for its built-in hooks.
 - **Cost when unused.** With an empty list no hook code runs and a call takes the path it took before hooks existed.
 
-Reference: HOOKS.md. Examples: EXAMPLES.md.
+## Who is calling, and add-on operations (0.5.1, 0.5.2)
+
+- **Principal and client.** Every request a hook receives names a `principal` (who the connection is: the OAuth user on Cloudflare; `local` or
+  `--principal` on a laptop) and, when the transport knows it, a `client` (the OAuth client id on Cloudflare; the `x-smriti-client` label on
+  `smriti serve`, renamable with `--client-header`). The laptop has one shared bearer token, so `client` there is a caller-chosen label and not
+  proof: to tell agents apart reliably, run one process per agent with its own `--principal`. `client` is absent when unknown, so older hooks see no change.
+- **Add-ons use the same path.** An add-on crate's operation runs through `Chain::run_op` (or `AddOn` and `handle_hooked_addon` for MCP tools), which is the
+  path a built-in tool takes: `before`, the closure inside one transaction with each hook's `in_txn`, `after` on a `notes` array, then `error` and `done`.
+  So an add-on gets deny, rewrite, filter, charge and audit from the hooks the owner configured, without a second mechanism.
+- **Schemas are tested against handlers.** A test checks that every argument a tool handler reads is in its `inputSchema` (0.5.2 added `subject` and the
+  per-call `scope` that had been missing), so a client that trusts `tools/list` sees every argument.
+
+Reference: HOOKS.md. Examples: EXAMPLES.md, and the worked examples at the top of HOOKS.md.
