@@ -200,7 +200,7 @@ export class SmritiStore extends DurableObject {
   }
   /// One MCP message (or batch) for a caller with `scopes`. Returns the reply text, null for a notification, and, for
   /// an erase, destroys the object's whole storage afterwards.
-  async rpc(scopes, body, principal = "unknown") {
+  async rpc(scopes, body, principal = "unknown", client = "") {
     const want = textToEmbed(body);
     const e0 = performance.now();
     const embed = want ? (want.texts ? await embedMany(this.env, want.texts) : await embedText(this.env, want.text, want.query)) : null;
@@ -212,7 +212,7 @@ export class SmritiStore extends DurableObject {
     if (hooks.length) { // hooks are configured: ask them first (hooks.mjs), then run the call with their answers
       const ask = want?.answer ? { question: want.question } : undefined;
       const c0 = performance.now();
-      const { out, chat: text } = await hookedRpc(hooks, principal, (o) => this.#wasm(o), { scopes, body, common, answer: ask,
+      const { out, chat: text } = await hookedRpc(hooks, principal, (o) => this.#wasm(o), { scopes, body, common, answer: ask, client,
         chat: async (messages) => { let t = await chatText(this.env, messages, 1200, this.#extras());
           if (t !== undefined && !this.#wasm({ op: "answer_ok", reply: t }).ok) t = await chatText(this.env, messages, 1200, this.#extras());
           return t; } });
@@ -502,7 +502,7 @@ function resourceServer(origin, server) {
       resourceMetadata: { resource: `${origin}/mcp`, authorization_servers: [origin], bearer_methods_supported: ["header"], resource_name: "Smriti" },
       requiredScopes: ["smriti:read"],
       validateToken: (env) => (resource, token) => server.validateToken(resource, token, env),
-      handler: { fetch: (request, env, ctx) => call(request, env, ctx.auth.scope.join(" "), String(ctx.auth.userId ?? ctx.auth.clientId ?? "oauth")) },
+      handler: { fetch: (request, env, ctx) => call(request, env, ctx.auth.scope.join(" "), String(ctx.auth.userId ?? ctx.auth.clientId ?? "oauth"), String(ctx.auth.clientId ?? "")) },
     });
     resourceServers.set(origin, rs);
   }
@@ -543,14 +543,14 @@ export default {
 };
 
 /// One MCP message for a caller with `scopes`, answered by the person's object.
-async function call(request, env, scopes, principal) {
+async function call(request, env, scopes, principal, client = "") {
   if (request.method !== "POST") return new Response(null, { status: 405, headers: { allow: "POST" } });
   const body = await request.text();
   if (body.length > 262144) return json({ error: "request too large" }, 413);
   const t0 = performance.now();
   const stub = env.STORE.get(env.STORE.idFromName(OWNER));
   let result;
-  try { result = await stub.rpc(scopes, body, principal); } catch (e) {
+  try { result = await stub.rpc(scopes, body, principal, client); } catch (e) {
     // The authorizer refused the connection or could not be asked for its scope: closed, never open.
     if (String(e?.message || e).includes("authorizer")) return json({ error: "not authorized" }, 403);
     throw e;

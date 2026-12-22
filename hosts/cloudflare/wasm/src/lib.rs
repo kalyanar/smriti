@@ -197,7 +197,7 @@ fn serve(request: Value) -> Value {
         access.scope = hscope;
         access = access.normalized();
     }
-    let mut chain = Chain::new(request["principal"].as_str().unwrap_or(""));
+    let mut chain = Chain::new(request["principal"].as_str().unwrap_or("")).with_client(request["client"].as_str().unwrap_or(""));
     if let Some(p) = presets.as_mut() {
         chain.push(p);
     }

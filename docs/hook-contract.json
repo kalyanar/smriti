@@ -13,7 +13,18 @@
     },
     "reply_allow": {"verdict": "allow"},
     "reply_allow_rewrite": {"verdict": "allow", "args": {"text": "Synthetic note one (checked)", "kind": "fact", "subject": "demo"}, "scope": {"subjects": ["demo"], "kinds": null}},
-    "reply_deny": {"verdict": "deny", "reason": "over budget"}
+    "reply_deny": {"verdict": "deny", "reason": "over budget"},
+    "request_with_client": {
+      "request_id": "<request_id>",
+      "principal": "work-laptop",
+      "client": "editor-agent",
+      "op": {
+        "name": "memory_remember",
+        "args": {"text": "Synthetic note one", "kind": "fact", "subject": "demo"},
+        "targets": [{"kind": "fact", "subject": "demo", "id": ""}],
+        "scope": null
+      }
+    }
   },
   "after": {
     "request": {

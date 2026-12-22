@@ -90,6 +90,8 @@ pub struct Op {
 pub struct Ctx {
     pub request_id: String,
     pub principal: String,
+    /// A finer identity of the caller where the transport has one (an OAuth client id, a label the client sent); empty when none.
+    pub client: String,
     /// The position of this call in its message (a batch has several).
     pub seq: usize,
     /// This hook's own slot for this request: written in `before`, read again in `in_txn`, `after` and `done`.
@@ -169,11 +171,18 @@ impl<T: Hook + ?Sized> Hook for Box<T> {
 /// The ordered list a host serves a connection with. `principal` is who the connection is.
 pub struct Chain<'a> {
     pub principal: String,
+    /// Which client is behind the connection, where the transport knows (empty: unknown). Sent to remote hooks as `client`.
+    pub client: String,
     pub(crate) hooks: Vec<&'a mut dyn Hook>,
 }
 impl<'a> Chain<'a> {
     pub fn new(principal: &str) -> Chain<'a> {
-        Chain { principal: principal.to_string(), hooks: Vec::new() }
+        Chain { principal: principal.to_string(), client: String::new(), hooks: Vec::new() }
+    }
+    /// Sets the client identity the hooks see in `cx.client`.
+    pub fn with_client(mut self, client: &str) -> Self {
+        self.client = client.to_string();
+        self
     }
     /// Adds a hook at the end of the list.
     pub fn push(&mut self, hook: &'a mut dyn Hook) -> &mut Self {
@@ -212,7 +221,7 @@ impl<'a> Chain<'a> {
         if !covered {
             return if write { in_one_txn(db, &mut |d| exec(d, &op)) } else { exec(db, &op) };
         }
-        let mut st = Run::new(crate::hex(env, 8), &principal, 0, self.hooks.len(), write);
+        let mut st = Run::new(crate::hex(env, 8), &principal, 0, self.hooks.len(), write).with_client(&self.client);
         let (targets, scope0, args0) = (op.targets.clone(), op.scope.clone(), op.args.clone());
         if let Err(reason) = self.before(&mut st, &mut op) {
             return Err(MemoryError(format!("Not allowed: {reason}")));
@@ -336,7 +345,11 @@ pub(crate) struct Run {
 }
 impl Run {
     pub fn new(request_id: String, principal: &str, seq: usize, hooks: usize, write: bool) -> Run {
-        Run { write, cx: Ctx { request_id, principal: principal.to_string(), seq, scratch: Value::Null }, slots: vec![Value::Null; hooks], allowed: Vec::new() }
+        Run { write, cx: Ctx { request_id, principal: principal.to_string(), client: String::new(), seq, scratch: Value::Null }, slots: vec![Value::Null; hooks], allowed: Vec::new() }
+    }
+    pub fn with_client(mut self, client: &str) -> Run {
+        self.cx.client = client.to_string();
+        self
     }
 }
 

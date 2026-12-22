@@ -562,3 +562,54 @@ fn a_number_or_a_list_as_the_answer_is_an_answer_not_an_abstention() {
         assert_eq!((r["recorded"].clone(), r["reason"].clone()), (json!(false), json!("the notes do not say")), "{r}");
     }
 }
+
+/// Every argument a tool's handler reads is in that tool's input schema, so an agent that only reads the schema can pass it.
+#[test]
+fn every_accepted_argument_is_in_the_schema() {
+    let accepted: &[(&str, &[&str])] = &[
+        ("memory_search", &["query", "limit", "scope"]),
+        ("memory_item", &["key", "scope"]),
+        ("memory_export", &["after", "limit", "scope"]),
+        ("memory_answer", &["question", "include_unverified", "scope"]),
+        ("memory_pages", &["slug"]),
+        ("memory_people", &[]),
+        ("memory_facts", &["limit"]),
+        ("memory_import_chat", &["text", "me", "date_order", "from_line"]),
+        ("memory_resolve", &["id", "side"]),
+        ("memory_person", &["action", "person", "into"]),
+        ("memory_remember", &["text", "kind", "at", "subject", "notes"]),
+        ("memory_update", &["key", "text"]),
+        ("memory_forget", &["key"]),
+        ("memory_erase", &["confirm"]),
+    ];
+    let list = smriti_mcp::tools_list(Scopes::ALL);
+    let tools = list["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), accepted.len());
+    for (name, args) in accepted {
+        let t = tools.iter().find(|t| t["name"] == *name).unwrap_or_else(|| panic!("no tool {name}"));
+        let props = t["inputSchema"]["properties"].as_object().unwrap();
+        for a in *args {
+            assert!(props.contains_key(*a), "{name}: argument `{a}` is accepted but missing from its schema");
+        }
+        for k in props.keys() {
+            assert!(args.contains(&k.as_str()), "{name}: schema lists `{k}` that the table above does not know");
+        }
+    }
+    // Per note of `notes`.
+    let item = tools.iter().find(|t| t["name"] == "memory_remember").unwrap()["inputSchema"]["properties"]["notes"]["items"]["properties"].clone();
+    for a in ["text", "kind", "subject", "at"] {
+        assert!(item.get(a).is_some(), "notes[].{a} missing from the schema");
+    }
+    // Nothing in the handler's source reads an argument name the table does not list (a new argument must be added to both).
+    let src = include_str!("../src/lib.rs");
+    let known: std::collections::HashSet<&str> = accepted.iter().flat_map(|(_, a)| a.iter().copied()).chain(["scope"]).collect();
+    let mut seen = std::collections::HashSet::new();
+    for pat in ["args[\"", "text_arg(args, \"", "text_arg(v, \""] {
+        for part in src.split(pat).skip(1) {
+            if let Some(n) = part.split('"').next() { seen.insert(n.to_string()); }
+        }
+    }
+    for n in &seen {
+        assert!(known.contains(n.as_str()), "the handler reads `{n}` but no schema above lists it");
+    }
+}

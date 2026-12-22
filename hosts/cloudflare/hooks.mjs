@@ -79,13 +79,16 @@ export function narrow(a, b) {
 }
 const isScope = (s) => s && (s.subjects != null || s.kinds != null);
 
-async function tell(entry, rid, principal, name, effect, error) {
+/// The optional `client` field of a hook request: which client is behind the connection (an OAuth client id); absent when unknown.
+const who = (client) => (client ? { client: String(client).slice(0, 256) } : {});
+
+async function tell(entry, rid, principal, name, effect, error, client) {
   for (let i = 0; i < 2; i++) {
     try {
       if (entry.kind === "authorizer") await entry.client.settle(rid, effect);
       else {
-        if (!effect && error) await entry.post("/error", { request_id: rid, principal, op: name, error }).catch(() => {});
-        await entry.post("/done", { request_id: rid, principal, op: name, outcome: effect ? "effect" : "no_effect" });
+        if (!effect && error) await entry.post("/error", { request_id: rid, principal, ...who(client), op: name, error }).catch(() => {});
+        await entry.post("/done", { request_id: rid, principal, ...who(client), op: name, outcome: effect ? "effect" : "no_effect" });
       }
       return true;
     } catch (e) { console.log(`hook ${entry.id} done failed: ${e?.message || e}`); }
@@ -94,10 +97,10 @@ async function tell(entry, rid, principal, name, effect, error) {
 }
 
 /// Runs the entries that listen to one planned call, in order. Returns `{rid, deny?, args, scope, allowed: [entry]}`.
-async function before(entries, principal, op) {
+async function before(entries, principal, op, client) {
   const rid = crypto.randomUUID();
   const st = { rid, name: op.name, args: op.args, scope: undefined, allowed: [], seq: op.seq, targets: op.targets, changed: false };
-  const release = async () => { for (const e of st.allowed.splice(0)) await tell(e, rid, principal, op.name, false); };
+  const release = async () => { for (const e of st.allowed.splice(0)) await tell(e, rid, principal, op.name, false, undefined, client); };
   for (const e of entries) {
     if (!e.covers(op.name)) continue;
     if (e.kind === "authorizer") {
@@ -118,7 +121,7 @@ async function before(entries, principal, op) {
     } else {
       let r;
       try {
-        r = await e.post("/before", { request_id: rid, principal, op: { name: op.name, args: st.args, targets: op.targets, scope: st.scope ?? null } });
+        r = await e.post("/before", { request_id: rid, principal, ...who(client), op: { name: op.name, args: st.args, targets: op.targets, scope: st.scope ?? null } });
       } catch (err) {
         console.log(`hook ${e.id} before failed: ${err?.message || err}`);
         if (e.failure === "open") { st.allowed.push(e); continue; }
@@ -140,12 +143,12 @@ async function before(entries, principal, op) {
 }
 
 /// `after` for a list of notes `[{key, kind, subject, text}]`: each listening hook may only remove notes or redact text.
-async function afterNotes(st, principal, name, notes) {
+async function afterNotes(st, principal, name, notes, client) {
   let cur = notes;
   for (const e of st.allowed) {
     if (e.kind !== "hook" || !e.covers(name)) continue;
     try {
-      const r = await e.post("/after", { request_id: st.rid, principal, op: name, output: { notes: cur } });
+      const r = await e.post("/after", { request_id: st.rid, principal, ...who(client), op: name, output: { notes: cur } });
       if (!Array.isArray(r?.notes)) throw new Error("no notes in the reply");
       const next = [];
       for (const n of r.notes) {
@@ -164,7 +167,7 @@ async function afterNotes(st, principal, name, notes) {
 /// Runs one MCP message under the list. `wasm(obj)` calls the object's wasm; `common` is what every call carries; `answer` is `{question}`
 /// when the message is a `memory_answer`, and `chat(messages)` makes the (async) model call.
 /// Returns `{out, chat}`: the wasm's reply (already narrowed by the hooks' `after`) and the model's text.
-export async function hookedRpc(entries, principal, wasm, { scopes, body, common, answer, chat }) {
+export async function hookedRpc(entries, principal, wasm, { scopes, body, common, answer, chat, client }) {
   // A list of exactly the old authorizer takes the old path, unchanged.
   if (entries.length === 1 && entries[0].legacy) return authorizedRpc(entries[0].client, principal, wasm, { scopes, body, common, answer, chat });
   // 1. what each authorizer lets the principal see at all
@@ -184,7 +187,7 @@ export async function hookedRpc(entries, principal, wasm, { scopes, body, common
   if (plan.err) throw new Error(plan.err);
   // 3. the chain, for each call
   const states = [];
-  for (const op of plan.ops) states.push(await before(entries, principal, op));
+  for (const op of plan.ops) states.push(await before(entries, principal, op, client));
   // 4. memory_answer: which notes may reach the model
   let answerKeys = null, text;
   const answering = states.find((s) => s.name === "memory_answer" && !s.deny);
@@ -201,7 +204,7 @@ export async function hookedRpc(entries, principal, wasm, { scopes, body, common
           notes = notes.filter((n) => ok.includes(n.key));
         }
       }
-      notes = await afterNotes(answering, principal, "memory_answer", notes);
+      notes = await afterNotes(answering, principal, "memory_answer", notes, client);
       answerKeys = notes.map((n) => n.key);
       const prep = wasm({ op: "answer_prepare", question, auth: { ...auth, results: answerKeys }, ...common });
       if (!prep.err && prep.notes > 0) text = await chat(prep.messages);
@@ -211,7 +214,7 @@ export async function hookedRpc(entries, principal, wasm, { scopes, body, common
   // one and the object's backfill gives it one.
   const calls = states.map((s) => ({ seq: s.seq, name: s.name, ...(s.deny != null ? { deny: s.deny } : {}), ...(s.changed ? { args: s.args } : {}), ...(s.scope ? { scope: s.scope } : {}) }));
   const run = states.some((s) => s.changed) ? { ...common, embed: undefined, dim: undefined } : common;
-  const out = wasm({ scopes, body, principal, hooks: { scope: hscope, calls, answer_keys: answerKeys }, ...run, ...(text !== undefined ? { chat: text } : {}) });
+  const out = wasm({ scopes, body, principal, ...who(client), hooks: { scope: hscope, calls, answer_keys: answerKeys }, ...run, ...(text !== undefined ? { chat: text } : {}) });
   if (out.err) return { out, chat: text };
   // 6. after: on what search, item and export return
   const request = JSON.parse(body);
@@ -228,7 +231,7 @@ export async function hookedRpc(entries, principal, wasm, { scopes, body, common
     const sc = r?.structuredContent;
     if (!sc || r.isError) continue;
     const list = s.name === "memory_search" ? sc.hits : s.name === "memory_export" ? sc.notes : [sc];
-    const notes = await afterNotes(s, principal, s.name, list.map((n) => ({ key: n.key, kind: n.kind, subject: n.subject, text: n.text ?? "" })));
+    const notes = await afterNotes(s, principal, s.name, list.map((n) => ({ key: n.key, kind: n.kind, subject: n.subject, text: n.text ?? "" })), client);
     if (notes.length === list.length && notes.every((n, i) => n.text === (list[i].text ?? ""))) continue;
     const kept = list.filter((n) => notes.some((x) => x.key === n.key)).map((n) => ({ ...n, ...(n.text !== undefined ? { text: notes.find((x) => x.key === n.key).text } : {}) }));
     if (s.name === "memory_item") {
@@ -249,7 +252,7 @@ export async function hookedRpc(entries, principal, wasm, { scopes, body, common
       const r = replies[replyAt(s.seq)]?.result;
       error = r?.isError ? String(r.content?.[0]?.text ?? "failed").slice(0, 300) : undefined;
     }
-    for (const e of s.allowed) await tell(e, s.rid, principal, s.name, effect, error);
+    for (const e of s.allowed) await tell(e, s.rid, principal, s.name, effect, error, client);
   }
   return { out, chat: text };
 }

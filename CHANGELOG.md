@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.2
+
+- **Fix: `subject` was missing from `memory_remember`'s input schema** (the handler always accepted it), so agents never passed it. It is now in the
+  schema, also per note inside `notes`. The read tools (`memory_search`, `memory_item`, `memory_export`, `memory_answer`) now list their optional
+  `scope` argument too. A test checks that every argument a handler reads is in its tool's schema.
+- **Hook requests identify the caller.** New optional `client` field in every remote hook request (`/before`, `/after`, `/done`, `/error`): the OAuth
+  client id on Cloudflare, the `x-smriti-client` header (a caller-chosen label) on `smriti serve`. `smriti serve` and `smriti stdio` take
+  `--principal NAME` (or `$SMRITI_PRINCIPAL`) in place of the fixed `local`. In Rust, `Ctx::client` and `Chain::with_client`. The field is absent when
+  unknown, so existing hooks are unaffected. See "Who is calling" in `docs/HOOKS.md`; `docs/hook-contract.json` has a request with `client`.
+- The crates and the Worker package are version 0.5.2.
+
 ## 0.5.1
 
 - **Add-on operations under the hook chain.** `Chain::run_op(db, env, OpDesc, f)` runs an add-on crate's own operation exactly as a

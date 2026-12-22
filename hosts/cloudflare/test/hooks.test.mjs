@@ -187,3 +187,17 @@ test("a hook that rewrites the text stores the rewritten note and no vector from
   assert.equal(result(out).structuredContent.vector, false);
   assert.equal(plain(obj, "memory_item", { key: result(out).structuredContent.key }).text, "write to [email]");
 });
+
+test("the optional client id reaches every remote hook request when the connection has one, and is absent otherwise", async () => {
+  const obj = makeObject();
+  const a = hook();
+  const { out } = await run(obj, list([entry("a", a)]), "memory_remember", { text: "x" }, { client: "oauth-client-1" });
+  assert.equal(result(out).isError, false);
+  assert.deepEqual(a.log.map((l) => [l.path, l.body.principal, l.body.client]), [["/before", "principal-1", "oauth-client-1"], ["/done", "principal-1", "oauth-client-1"]]);
+  const b = hook();
+  await run(obj, list([entry("b", b)]), "memory_search", { query: "x" }, { client: "oauth-client-1" });
+  assert.ok(b.log.filter((l) => l.path === "/after").every((l) => l.body.client === "oauth-client-1"));
+  const c = hook();
+  await run(obj, list([entry("c", c)]), "memory_remember", { text: "y" });
+  assert.ok(c.log.length >= 2 && c.log.every((l) => !("client" in l.body)), "no client: the field is not sent");
+});

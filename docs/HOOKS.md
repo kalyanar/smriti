@@ -19,7 +19,7 @@ pub trait Hook {
     fn done(&mut self, cx: &Ctx, outcome: Outcome) {}     // Effect | NoEffect; cannot change the reply
     fn error(&mut self, cx: &Ctx, err: &str) {}           // the call failed after this hook allowed it
 }
-pub struct Ctx { pub request_id: String, pub principal: String, pub seq: usize, pub scratch: serde_json::Value }
+pub struct Ctx { pub request_id: String, pub principal: String, pub client: String, pub seq: usize, pub scratch: serde_json::Value }
 pub struct Op { pub name: String, pub args: Value, pub targets: Vec<OwnedTarget>, pub scope: Option<Scope> }
 pub struct Output { pub op: String, pub notes: Vec<OutNote> }          // OutNote { key, kind, subject, text }
 ```
@@ -149,7 +149,7 @@ A `kind: "hook"` entry gets JSON POSTs. The exact wire contract is the next sect
 
 ## Remote hook contract
 
-The same on the Cloudflare Worker and the local server (`smriti serve`). A runnable fixture of every request and reply is
+The same on the Cloudflare Worker and the local server (`smriti serve`). A runnable fixture of every request and reply (including a request with `client`) is
 [hook-contract.json](hook-contract.json); `crates/smriti-server/tests/hook_contract.rs` checks the local server against it.
 
 **Transport.** For each stage Smriti sends `POST <url or binding><path>` with `content-type: application/json` and, when the entry
@@ -169,6 +169,23 @@ a failure is ignored. Make `/done` idempotent on `request_id`.
 call failed after the entry allowed it), then `/done`. `request_id` and `principal` are the same in every call of one operation. A call
 that cannot run (bad argument, missing note) is never offered to a hook. The entry that denies is not sent `/done`; entries that had already
 allowed get `/done` with `no_effect`. An entry only hears the operations its `ops` list names.
+
+### Who is calling: `principal` and `client`
+
+Every request carries `principal`, and, when the transport knows it, an optional `client`. Both are the same in every request of one
+operation. `client` is **absent** (not empty) when there is none, so a hook written before it existed sees no change.
+
+| Transport | `principal` | `client` |
+|---|---|---|
+| `smriti serve` (HTTP, bearer token) | `--principal NAME`, else `$SMRITI_PRINCIPAL`, else `local` | the request header `x-smriti-client`, if the caller sent one (1 to 128 printable characters) |
+| `smriti stdio` | `--principal NAME`, else `$SMRITI_PRINCIPAL`, else `local` | none |
+| Cloudflare, OAuth sign-in | the token's user id | the OAuth client id the token was issued to (one per connected app) |
+| Cloudflare, static `SMRITI_API_TOKEN` | `api-token` | none |
+
+The local server has one shared bearer token, so it cannot prove which agent is calling: `x-smriti-client` is a label the caller
+chooses (most MCP clients can send extra headers), good for telling agents apart in logs, quotas and routing, but **not** proof of
+identity. To tell agents apart reliably on a laptop, run one `smriti serve` or `smriti stdio` per agent with its own `--principal`.
+On Cloudflare the OAuth client id is issued by the sign-in and is not chosen by the caller.
 
 ### `POST /before`
 
@@ -257,7 +274,7 @@ JSON itself when it starts with `[`). It is read once at start; a list that does
 - An object is a remote hook (kind `hook`, the default) or authorizer, with `url` (not `binding`: a service binding exists only on
   Cloudflare), `ops`, `failure` (`closed` default, `open`) and `timeout_ms` (default 5000). The bearer token is
   `$SMRITI_HOOK_TOKEN_<ID>`, as on Cloudflare.
-- The principal is `local`. The wire shapes are the ones in the table above, so one remote hook serves both hosts unchanged.
+- The principal is `local` unless you set `--principal NAME` (or `$SMRITI_PRINCIPAL`) on `serve` or `stdio`; over HTTP a caller may also send an `x-smriti-client` header, which reaches the hooks as `client` (see "Who is calling"). The wire shapes are the ones in the table above, so one remote hook serves both hosts unchanged.
 - Unlike Cloudflare there is no planning step: each call is run through the list as it happens, and the built-ins are in the
   same transaction as the write. A remote `/after` that fails removes every note from the reply when the entry is `closed`.
 - Hooks apply to `serve` and `stdio`. `smriti export`, `import` and `erase` on the command line do not run them.

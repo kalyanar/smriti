@@ -137,6 +137,14 @@ fn list(v: &Value) -> Option<Vec<String>> {
 
 /// A remote hook over HTTP: the same four calls as the Cloudflare host's `kind: "hook"`.
 struct HttpHook(Arc<Remote>);
+/// Adds the optional `client` field to a request body when the connection has one (absent otherwise, so old hooks see no change).
+fn who(cx: &Ctx, mut body: Value) -> Value {
+    if !cx.client.is_empty() {
+        body["client"] = json!(cx.client);
+    }
+    body
+}
+
 impl Hook for HttpHook {
     fn ops(&self) -> OpSet {
         self.0.opset()
@@ -146,7 +154,7 @@ impl Hook for HttpHook {
     }
     fn before(&mut self, cx: &mut Ctx, op: &mut Op) -> Verdict {
         cx.scratch = json!({"op": op.name});
-        let r = match self.0.post("/before", &json!({"request_id": cx.request_id, "principal": cx.principal, "op": op_json(op)})) {
+        let r = match self.0.post("/before", &who(cx, json!({"request_id": cx.request_id, "principal": cx.principal, "op": op_json(op)}))) {
             Ok(r) => r,
             Err(e) => return Verdict::Fail(e),
         };
@@ -167,7 +175,7 @@ impl Hook for HttpHook {
     }
     fn after(&mut self, cx: &Ctx, out: &mut Output) {
         let notes: Vec<Value> = out.notes.iter().map(|n| json!({"key": n.key, "kind": n.kind, "subject": n.subject, "text": n.text})).collect();
-        match self.0.post("/after", &json!({"request_id": cx.request_id, "principal": cx.principal, "op": out.op, "output": {"notes": notes}})) {
+        match self.0.post("/after", &who(cx, json!({"request_id": cx.request_id, "principal": cx.principal, "op": out.op, "output": {"notes": notes}}))) {
             // A reply without a `notes` array is no answer (as on Cloudflare): closed removes every note, open leaves them.
             Ok(r) if !r["notes"].is_array() => {
                 if self.0.failure == FailPolicy::Closed {
@@ -189,7 +197,7 @@ impl Hook for HttpHook {
         }
     }
     fn done(&mut self, cx: &Ctx, outcome: Outcome) {
-        let body = json!({"request_id": cx.request_id, "principal": cx.principal, "op": cx.scratch["op"], "outcome": if outcome == Outcome::Effect { "effect" } else { "no_effect" }});
+        let body = who(cx, json!({"request_id": cx.request_id, "principal": cx.principal, "op": cx.scratch["op"], "outcome": if outcome == Outcome::Effect { "effect" } else { "no_effect" }}));
         for _ in 0..2 {
             if self.0.post("/done", &body).is_ok() {
                 break;
@@ -197,7 +205,7 @@ impl Hook for HttpHook {
         }
     }
     fn error(&mut self, cx: &Ctx, err: &str) {
-        let _ = self.0.post("/error", &json!({"request_id": cx.request_id, "principal": cx.principal, "op": cx.scratch["op"], "error": err}));
+        let _ = self.0.post("/error", &who(cx, json!({"request_id": cx.request_id, "principal": cx.principal, "op": cx.scratch["op"], "error": err})));
     }
 }
 

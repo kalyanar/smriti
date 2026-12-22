@@ -228,3 +228,109 @@ fn the_bearer_token_comes_from_the_environment() {
     let s = seen.lock().unwrap();
     assert!(s.iter().all(|x| x.1.iter().any(|(k, v)| k == "authorization" && v == "Bearer synthetic-token")));
 }
+
+/// The optional `client` field: present in every request of a call when the connection has one, absent otherwise.
+#[test]
+fn client_identity_is_an_optional_field_on_every_request() {
+    let f = fixture();
+    let (url, seen) = stub(|_, _| (200, "{\"verdict\":\"allow\",\"notes\":[]}".into(), Duration::ZERO));
+    let cfg = format!(r#"[{{"id":"who","url":"{url}","timeout_ms":2000}}]"#);
+    let specs = hookcfg::parse(&cfg).unwrap();
+    let mut d = db();
+    let args = f["before"]["request"]["op"]["args"].clone();
+    let send = |d: &mut Native, principal: &str, client: &str, tool: &str, args: &Value| {
+        let mut boxed = hookcfg::instantiate(&specs);
+        let mut chain = Chain::new(principal).with_client(client);
+        for h in boxed.iter_mut() {
+            chain.push(&mut **h);
+        }
+        let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":args}}).to_string();
+        handle_hooked(d, &E, &mut Access::open(Scopes::ALL), &mut chain, &body, &mut Models::none());
+    };
+    send(&mut d, "work-laptop", "editor-agent", "memory_remember", &args);
+    {
+        let s = seen.lock().unwrap();
+        assert_eq!(s.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["/before", "/done"]);
+        assert_eq!(plain(s[0].2.clone()), f["before"]["request_with_client"]);
+        assert_eq!(s[1].2["client"], "editor-agent");
+        assert_eq!(s[1].2["principal"], "work-laptop");
+    }
+    seen.lock().unwrap().clear();
+    send(&mut d, "work-laptop", "editor-agent", "memory_search", &json!({"query":"Synthetic"}));
+    assert!(seen.lock().unwrap().iter().any(|x| x.0 == "/after" && x.2["client"] == "editor-agent"));
+    // No client: the field is not sent at all.
+    seen.lock().unwrap().clear();
+    send(&mut d, "local", "", "memory_remember", &args);
+    assert!(seen.lock().unwrap().iter().all(|x| x.2.get("client").is_none()));
+}
+
+/// `smriti stdio --principal NAME` and $SMRITI_PRINCIPAL name the connection in every hook request (default `local`).
+#[test]
+fn stdio_principal_reaches_the_hook() {
+    use std::process::{Command, Stdio};
+    let (url, seen) = stub(|_, _| (200, "{\"verdict\":\"allow\"}".into(), Duration::ZERO));
+    let dir = std::env::temp_dir().join(format!("smriti-principal-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = dir.join("hooks.json");
+    std::fs::write(&cfg, format!(r#"[{{"id":"who","url":"{url}","timeout_ms":2000}}]"#)).unwrap();
+    let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_remember","arguments":{"text":"Synthetic note"}}}).to_string();
+    for (flag, env, want) in [(Some("agent-a"), None, "agent-a"), (None, Some("agent-b"), "agent-b"), (None, None, "local")] {
+        seen.lock().unwrap().clear();
+        let mut c = Command::new(env!("CARGO_BIN_EXE_smriti"));
+        c.args(["stdio", "--db"]).arg(dir.join("s.db")).arg("--hooks").arg(&cfg);
+        if let Some(f) = flag { c.args(["--principal", f]); }
+        c.env_remove("SMRITI_PRINCIPAL").env_remove("SMRITI_EMBED_URL").env_remove("SMRITI_CHAT_URL").env_remove("SMRITI_HOOKS");
+        if let Some(e) = env { c.env("SMRITI_PRINCIPAL", e); }
+        let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        writeln!(child.stdin.take().unwrap(), "{body}").unwrap();
+        child.wait_with_output().unwrap();
+        let s = seen.lock().unwrap();
+        assert!(!s.is_empty(), "the hook was asked");
+        assert!(s.iter().all(|x| x.2["principal"] == want && x.2.get("client").is_none()), "{want}: {s:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `smriti serve`: `--principal` names the connection and the optional `x-smriti-client` header becomes `client`.
+#[test]
+fn serve_sends_principal_and_client_label() {
+    use std::process::{Command, Stdio};
+    let (url, seen) = stub(|_, _| (200, "{\"verdict\":\"allow\"}".into(), Duration::ZERO));
+    let dir = std::env::temp_dir().join(format!("smriti-serve-who-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = dir.join("hooks.json");
+    std::fs::write(&cfg, format!(r#"[{{"id":"who","url":"{url}","timeout_ms":2000}}]"#)).unwrap();
+    let addr = { let l = TcpListener::bind("127.0.0.1:0").unwrap(); l.local_addr().unwrap().to_string() };
+    let mut child = Command::new(env!("CARGO_BIN_EXE_smriti"))
+        .args(["serve", "--addr", &addr, "--principal", "laptop", "--db"]).arg(dir.join("s.db")).arg("--hooks").arg(&cfg)
+        .env("SMRITI_TOKEN", "test-token").env_remove("SMRITI_EMBED_URL").env_remove("SMRITI_CHAT_URL").env_remove("SMRITI_HOOKS")
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    for _ in 0..100 {
+        if std::net::TcpStream::connect(&addr).is_ok() { break }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_remember","arguments":{"text":"Synthetic note"}}}).to_string();
+    let post = |extra: &str| {
+        let mut s = std::net::TcpStream::connect(&addr).unwrap();
+        write!(s, "POST /mcp HTTP/1.1\r\nhost: x\r\nauthorization: Bearer test-token\r\ncontent-type: application/json\r\n{extra}connection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+    };
+    post("x-smriti-client: editor-agent\r\n");
+    {
+        let s = seen.lock().unwrap();
+        assert!(!s.is_empty() && s.iter().all(|x| x.2["principal"] == "laptop" && x.2["client"] == "editor-agent"), "{s:?}");
+    }
+    seen.lock().unwrap().clear();
+    post("");
+    post("x-smriti-client: \r\n");
+    let s = seen.lock().unwrap();
+    assert!(!s.is_empty() && s.iter().all(|x| x.2["principal"] == "laptop" && x.2.get("client").is_none()), "{s:?}");
+    drop(s);
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -15,8 +15,8 @@ use std::time::Instant;
 
 const MAX_BODY: u64 = 256 * 1024;
 const USAGE: &str = "smriti: your own memory store, one local program\n\n\
-usage:\n  smriti serve  [--db FILE] [--addr 127.0.0.1:8787] [--allow-remote] [--ollama] [--hooks FILE]   MCP over HTTP at /mcp (bearer token); --ollama: models from a local Ollama\n  \
-smriti stdio  [--db FILE] [--hooks FILE]                            MCP over stdin/stdout (no token)\n  \
+usage:\n  smriti serve  [--db FILE] [--addr 127.0.0.1:8787] [--allow-remote] [--ollama] [--hooks FILE] [--principal NAME]   MCP over HTTP at /mcp (bearer token); --ollama: models from a local Ollama\n  \
+smriti stdio  [--db FILE] [--hooks FILE] [--principal NAME]                          MCP over stdin/stdout (no token)\n  \
 smriti export [--db FILE]                                            every note as JSON lines on stdout\n  \
 smriti import FILE [--db FILE] [--chat NAME] [--day-first|--month-first]   add a WhatsApp .txt export or a `smriti export` .jsonl file; repeating it adds nothing\n  \
 smriti erase  [--db FILE] --yes                                      destroy the whole store\n  \
@@ -197,8 +197,20 @@ struct Req {
     path: String,
     origin: Option<String>,
     bearer: Option<String>,
+    /// The optional label the caller gave itself (`x-smriti-client`), for hooks. Not authenticated.
+    client: Option<String>,
     close: bool,
     body: Vec<u8>,
+}
+
+/// A caller's self-chosen label: 1 to 128 printable characters, else none.
+fn client_label(v: &str) -> Option<String> {
+    (!v.is_empty() && v.chars().count() <= 128 && v.chars().all(|c| !c.is_control())).then(|| v.to_string())
+}
+
+/// The principal of a connection: `--principal`, else $SMRITI_PRINCIPAL, else `local`.
+fn principal_name(flag: Option<String>) -> String {
+    flag.or_else(|| std::env::var("SMRITI_PRINCIPAL").ok()).filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "local".into())
 }
 
 /// Reads one HTTP/1.1 request from `stream` (`pending` holds bytes already read). `Ok(None)`: the peer is done.
@@ -223,7 +235,7 @@ fn read_request(stream: &mut std::net::TcpStream, pending: &mut Vec<u8>) -> std:
     let first = lines.next().unwrap_or("");
     let mut parts = first.split(' ');
     let (method, target) = (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string());
-    let mut req = Req { method, path: target.split('?').next().unwrap_or("").to_string(), origin: None, bearer: None, close: first.ends_with("HTTP/1.0"), body: vec![] };
+    let mut req = Req { method, path: target.split('?').next().unwrap_or("").to_string(), origin: None, bearer: None, client: None, close: first.ends_with("HTTP/1.0"), body: vec![] };
     let (mut length, mut expect) = (0usize, false);
     for l in lines {
         let Some((k, v)) = l.split_once(':') else { continue };
@@ -232,6 +244,7 @@ fn read_request(stream: &mut std::net::TcpStream, pending: &mut Vec<u8>) -> std:
             "content-length" => length = v.parse().map_err(|_| bad("bad content-length"))?,
             "origin" => req.origin = Some(v.to_string()),
             "authorization" => req.bearer = v.strip_prefix("Bearer ").map(str::to_string),
+            "x-smriti-client" => req.client = client_label(v),
             "connection" => req.close |= v.eq_ignore_ascii_case("close"),
             "expect" => expect = v.eq_ignore_ascii_case("100-continue"),
             "transfer-encoding" => return Err(bad("chunked requests are not supported")),
@@ -268,19 +281,25 @@ fn respond(stream: &mut std::net::TcpStream, status: u16, body: &str, extra: &st
 }
 
 /// One message through the hook list (a fresh set of hooks per request), or straight through `handle` when there is none.
-fn run_message(db: &mut Native, setup: &Setup, specs: &[hookcfg::Spec], text: &str) -> ((Option<String>, smriti_mcp::After), f64) {
+fn run_message(db: &mut Native, setup: &Setup, specs: &[hookcfg::Spec], principal: &str, client: &str, text: &str) -> ((Option<String>, smriti_mcp::After), f64) {
     if specs.is_empty() {
         return setup.with(|m| handle(db, &Host, Scopes::ALL, text, m));
     }
     let mut boxed = hookcfg::instantiate(specs);
-    let mut chain = Chain::new("local");
+    let mut chain = Chain::new(principal).with_client(client);
     for h in boxed.iter_mut() {
         chain.push(&mut **h);
     }
     setup.with(|m| handle_hooked(db, &Host, &mut Access::open(Scopes::ALL), &mut chain, text, m))
 }
 
-fn serve_connection(mut stream: std::net::TcpStream, db: &Mutex<Native>, setup: &Setup, jobs: &Jobs, token: &str, allow_remote: bool, specs: &[hookcfg::Spec]) -> std::io::Result<()> {
+/// What one connection needs from the server's settings: the hooks and the principal name they see.
+struct Hooked<'a> {
+    specs: &'a [hookcfg::Spec],
+    principal: &'a str,
+}
+
+fn serve_connection(mut stream: std::net::TcpStream, db: &Mutex<Native>, setup: &Setup, jobs: &Jobs, token: &str, allow_remote: bool, hooked: Hooked<'_>) -> std::io::Result<()> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(std::time::Duration::from_secs(120)))?;
     let mut pending = Vec::new();
@@ -328,7 +347,7 @@ fn serve_connection(mut stream: std::net::TcpStream, db: &Mutex<Native>, setup: 
                 Err(_) => (400, "{\"error\":\"not text\"}".into()),
                 Ok(text) => {
                     let mut db = db.lock().unwrap_or_else(|p| p.into_inner());
-                    let ((reply, after), embed_ms) = run_message(&mut db, setup, specs, text);
+                    let ((reply, after), embed_ms) = run_message(&mut db, setup, hooked.specs, hooked.principal, req.client.as_deref().unwrap_or(""), text);
                     embed_spent = embed_ms;
                     if after.brain {
                         jobs.kick_brain();
@@ -488,7 +507,7 @@ fn background(db: &Mutex<Native>, setup: &Setup, jobs: &Jobs) {
     }
 }
 
-fn serve(db_path: PathBuf, addr: String, allow_remote: bool, specs: Arc<Vec<hookcfg::Spec>>) {
+fn serve(db_path: PathBuf, addr: String, allow_remote: bool, specs: Arc<Vec<hookcfg::Spec>>, principal: String) {
     let host: std::net::SocketAddr = addr.parse().unwrap_or_else(|_| fail("--addr must be like 127.0.0.1:8787"));
     if !host.ip().is_loopback() && !allow_remote {
         fail("that address is not loopback; add --allow-remote only if you mean to expose your memory to the network");
@@ -527,14 +546,14 @@ fn serve(db_path: PathBuf, addr: String, allow_remote: bool, specs: Arc<Vec<hook
     eprintln!("smriti: bearer token in {} (or $SMRITI_TOKEN)", token_path(&db_path).display());
     eprintln!("smriti: claude mcp add --transport http smriti http://{addr}/mcp --header \"Authorization: Bearer $(cat {})\"", token_path(&db_path).display());
     for stream in listener.incoming().flatten() {
-        let (db, token, setup, jobs, specs) = (db.clone(), token.clone(), setup.clone(), jobs.clone(), specs.clone());
+        let (db, token, setup, jobs, specs, principal) = (db.clone(), token.clone(), setup.clone(), jobs.clone(), specs.clone(), principal.clone());
         std::thread::spawn(move || {
-            let _ = serve_connection(stream, &db, &setup, &jobs, &token, allow_remote, &specs);
+            let _ = serve_connection(stream, &db, &setup, &jobs, &token, allow_remote, Hooked { specs: &specs, principal: &principal });
         });
     }
 }
 
-fn stdio(db_path: PathBuf, specs: Vec<hookcfg::Spec>) {
+fn stdio(db_path: PathBuf, specs: Vec<hookcfg::Spec>, principal: String) {
     let setup = Setup::from_env();
     let mut db = open(&db_path);
     let stdin = std::io::stdin();
@@ -544,7 +563,7 @@ fn stdio(db_path: PathBuf, specs: Vec<hookcfg::Spec>) {
         if line.trim().is_empty() {
             continue;
         }
-        let ((reply, after), _) = run_message(&mut db, &setup, &specs, &line);
+        let ((reply, after), _) = run_message(&mut db, &setup, &specs, &principal, "", &line);
         if after.erased {
             after_erase(&mut db);
         }
@@ -583,6 +602,7 @@ fn main() {
     let (mut remote, mut yes) = (false, false);
     let (mut file, mut chat_me, mut order) = (None::<PathBuf>, String::new(), None);
     let mut hooks_file = None::<PathBuf>;
+    let mut principal = None::<String>;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -591,6 +611,7 @@ fn main() {
             "--allow-remote" => remote = true,
             "--yes" => yes = true,
             "--hooks" => hooks_file = Some(PathBuf::from(it.next().unwrap_or_else(|| fail("--hooks needs a file")))),
+            "--principal" => principal = Some(it.next().unwrap_or_else(|| fail("--principal needs a name"))),
             "--chat" => chat_me = it.next().unwrap_or_else(|| fail("--chat needs the name you go by in the chat")),
             "--day-first" => order = Some(smriti_mcp::import::DateOrder::Dmy),
             "--month-first" => order = Some(smriti_mcp::import::DateOrder::Mdy),
@@ -609,8 +630,8 @@ fn main() {
     }
     let specs = if matches!(command.as_str(), "serve" | "stdio") { hookcfg::load(hooks_file.as_deref()).unwrap_or_else(|e| fail(&e)) } else { Vec::new() };
     match command.as_str() {
-        "serve" => serve(db, addr, remote, Arc::new(specs)),
-        "stdio" => stdio(db, specs),
+        "serve" => serve(db, addr, remote, Arc::new(specs), principal_name(principal)),
+        "stdio" => stdio(db, specs, principal_name(principal)),
         "export" => export(db),
         "import" => {
             let file = file.unwrap_or_else(|| fail("import needs a file: smriti import FILE"));
