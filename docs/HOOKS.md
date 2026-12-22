@@ -177,7 +177,7 @@ operation. `client` is **absent** (not empty) when there is none, so a hook writ
 
 | Transport | `principal` | `client` |
 |---|---|---|
-| `smriti serve` (HTTP, bearer token) | `--principal NAME`, else `$SMRITI_PRINCIPAL`, else `local` | the request header `x-smriti-client`, if the caller sent one (1 to 128 printable characters) |
+| `smriti serve` (HTTP, bearer token) | `--principal NAME`, else `$SMRITI_PRINCIPAL`, else `local` | the request header `x-smriti-client` (name configurable, see "Header names"), if the caller sent one (1 to 128 printable characters) |
 | `smriti stdio` | `--principal NAME`, else `$SMRITI_PRINCIPAL`, else `local` | none |
 | Cloudflare, OAuth sign-in | the token's user id | the OAuth client id the token was issued to (one per connected app) |
 | Cloudflare, static `SMRITI_API_TOKEN` | `api-token` | none |
@@ -186,6 +186,21 @@ The local server has one shared bearer token, so it cannot prove which agent is 
 chooses (most MCP clients can send extra headers), good for telling agents apart in logs, quotas and routing, but **not** proof of
 identity. To tell agents apart reliably on a laptop, run one `smriti serve` or `smriti stdio` per agent with its own `--principal`.
 On Cloudflare the OAuth client id is issued by the sign-in and is not chosen by the caller.
+
+### Header names
+
+Smriti reads and sends one custom HTTP header; every other header it touches is a standard one (`authorization`, `origin`,
+`content-type`, `content-length`, `connection`, `www-authenticate`, `server-timing`) and is not configurable.
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `smriti serve --client-header NAME` or `$SMRITI_CLIENT_HEADER` | `x-smriti-client` | Request header whose value (1 to 128 printable characters) is sent to hooks as `client`. |
+
+The name must be an RFC 7230 token (letters, digits and ``!#$%&'*+-.^_`|~``, at most 64), is matched case-insensitively, and may not be
+`authorization`, `host`, `cookie`, `set-cookie`, `origin`, `connection`, `transfer-encoding`, `expect`, `upgrade`, `te`, `trailer`,
+`www-authenticate` or any `content-*`: `smriti serve` refuses to start with such a name. Once a name is set, the default name is ignored.
+The Cloudflare host reads no custom header (its `client` is the OAuth client id), and the requests Smriti sends to a hook carry only
+`content-type` and, with a token, `authorization`, so it has nothing to configure there.
 
 ### `POST /before`
 

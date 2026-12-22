@@ -15,7 +15,7 @@ use std::time::Instant;
 
 const MAX_BODY: u64 = 256 * 1024;
 const USAGE: &str = "smriti: your own memory store, one local program\n\n\
-usage:\n  smriti serve  [--db FILE] [--addr 127.0.0.1:8787] [--allow-remote] [--ollama] [--hooks FILE] [--principal NAME]   MCP over HTTP at /mcp (bearer token); --ollama: models from a local Ollama\n  \
+usage:\n  smriti serve  [--db FILE] [--addr 127.0.0.1:8787] [--allow-remote] [--ollama] [--hooks FILE] [--principal NAME] [--client-header NAME]   MCP over HTTP at /mcp (bearer token); --ollama: models from a local Ollama\n  \
 smriti stdio  [--db FILE] [--hooks FILE] [--principal NAME]                          MCP over stdin/stdout (no token)\n  \
 smriti export [--db FILE]                                            every note as JSON lines on stdout\n  \
 smriti import FILE [--db FILE] [--chat NAME] [--day-first|--month-first]   add a WhatsApp .txt export or a `smriti export` .jsonl file; repeating it adds nothing\n  \
@@ -214,7 +214,7 @@ fn principal_name(flag: Option<String>) -> String {
 }
 
 /// Reads one HTTP/1.1 request from `stream` (`pending` holds bytes already read). `Ok(None)`: the peer is done.
-fn read_request(stream: &mut std::net::TcpStream, pending: &mut Vec<u8>) -> std::io::Result<Option<Req>> {
+fn read_request(stream: &mut std::net::TcpStream, pending: &mut Vec<u8>, client_header: &str) -> std::io::Result<Option<Req>> {
     let bad = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, m.to_string());
     let mut buf = [0u8; 8192];
     let end = loop {
@@ -240,11 +240,15 @@ fn read_request(stream: &mut std::net::TcpStream, pending: &mut Vec<u8>) -> std:
     for l in lines {
         let Some((k, v)) = l.split_once(':') else { continue };
         let v = v.trim();
-        match k.to_ascii_lowercase().as_str() {
+        let k = k.trim().to_ascii_lowercase();
+        if k == client_header {
+            req.client = client_label(v);
+            continue;
+        }
+        match k.as_str() {
             "content-length" => length = v.parse().map_err(|_| bad("bad content-length"))?,
             "origin" => req.origin = Some(v.to_string()),
             "authorization" => req.bearer = v.strip_prefix("Bearer ").map(str::to_string),
-            "x-smriti-client" => req.client = client_label(v),
             "connection" => req.close |= v.eq_ignore_ascii_case("close"),
             "expect" => expect = v.eq_ignore_ascii_case("100-continue"),
             "transfer-encoding" => return Err(bad("chunked requests are not supported")),
@@ -297,13 +301,45 @@ fn run_message(db: &mut Native, setup: &Setup, specs: &[hookcfg::Spec], principa
 struct Hooked<'a> {
     specs: &'a [hookcfg::Spec],
     principal: &'a str,
+    /// The request header (lowercase) that carries the caller's own label.
+    client_header: &'a str,
+}
+
+const DEFAULT_CLIENT_HEADER: &str = "x-smriti-client";
+
+/// A header name for a setting: an RFC 7230 token, compared case-insensitively (returned lowercase), and not one the server or HTTP
+/// itself uses (authorization, host, cookie, content-*, and the connection-level ones).
+fn header_name(name: &str) -> Result<String, String> {
+    const TCHAR: &str = "!#$%&'*+-.^_`|~";
+    let n = name.trim().to_ascii_lowercase();
+    if n.is_empty() || n.len() > 64 || !n.chars().all(|c| c.is_ascii_alphanumeric() || TCHAR.contains(c)) {
+        return Err(format!("{name:?} is not a valid header name (letters, digits and !#$%&'*+-.^_`|~, at most 64)"));
+    }
+    const STANDARD: [&str; 12] = ["authorization", "host", "cookie", "set-cookie", "origin", "connection", "transfer-encoding", "expect", "upgrade", "te", "trailer", "www-authenticate"];
+    if n.starts_with("content-") || STANDARD.contains(&n.as_str()) {
+        return Err(format!("{n} is a standard header and cannot carry the client label"));
+    }
+    Ok(n)
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::header_name;
+    #[test]
+    fn names() {
+        assert_eq!(header_name("X-Agent").unwrap(), "x-agent");
+        assert_eq!(header_name(" x-smriti-client ").unwrap(), "x-smriti-client");
+        for bad in ["", "bad name", "a:b", "x/y", "Authorization", "HOST", "Cookie", "content-type", "Content-Length", "origin"] {
+            assert!(header_name(bad).is_err(), "{bad}");
+        }
+    }
 }
 
 fn serve_connection(mut stream: std::net::TcpStream, db: &Mutex<Native>, setup: &Setup, jobs: &Jobs, token: &str, allow_remote: bool, hooked: Hooked<'_>) -> std::io::Result<()> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(std::time::Duration::from_secs(120)))?;
     let mut pending = Vec::new();
-    while let Some(req) = read_request(&mut stream, &mut pending)? {
+    while let Some(req) = read_request(&mut stream, &mut pending, hooked.client_header)? {
         let started = Instant::now();
         let mut extra = "";
         let mut embed_spent = 0.0f64;
@@ -507,7 +543,7 @@ fn background(db: &Mutex<Native>, setup: &Setup, jobs: &Jobs) {
     }
 }
 
-fn serve(db_path: PathBuf, addr: String, allow_remote: bool, specs: Arc<Vec<hookcfg::Spec>>, principal: String) {
+fn serve(db_path: PathBuf, addr: String, allow_remote: bool, specs: Arc<Vec<hookcfg::Spec>>, principal: String, client_header: String) {
     let host: std::net::SocketAddr = addr.parse().unwrap_or_else(|_| fail("--addr must be like 127.0.0.1:8787"));
     if !host.ip().is_loopback() && !allow_remote {
         fail("that address is not loopback; add --allow-remote only if you mean to expose your memory to the network");
@@ -547,8 +583,9 @@ fn serve(db_path: PathBuf, addr: String, allow_remote: bool, specs: Arc<Vec<hook
     eprintln!("smriti: claude mcp add --transport http smriti http://{addr}/mcp --header \"Authorization: Bearer $(cat {})\"", token_path(&db_path).display());
     for stream in listener.incoming().flatten() {
         let (db, token, setup, jobs, specs, principal) = (db.clone(), token.clone(), setup.clone(), jobs.clone(), specs.clone(), principal.clone());
+        let client_header = client_header.clone();
         std::thread::spawn(move || {
-            let _ = serve_connection(stream, &db, &setup, &jobs, &token, allow_remote, Hooked { specs: &specs, principal: &principal });
+            let _ = serve_connection(stream, &db, &setup, &jobs, &token, allow_remote, Hooked { specs: &specs, principal: &principal, client_header: &client_header });
         });
     }
 }
@@ -603,6 +640,7 @@ fn main() {
     let (mut file, mut chat_me, mut order) = (None::<PathBuf>, String::new(), None);
     let mut hooks_file = None::<PathBuf>;
     let mut principal = None::<String>;
+    let mut client_header = None::<String>;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -612,6 +650,7 @@ fn main() {
             "--yes" => yes = true,
             "--hooks" => hooks_file = Some(PathBuf::from(it.next().unwrap_or_else(|| fail("--hooks needs a file")))),
             "--principal" => principal = Some(it.next().unwrap_or_else(|| fail("--principal needs a name"))),
+            "--client-header" => client_header = Some(it.next().unwrap_or_else(|| fail("--client-header needs a header name"))),
             "--chat" => chat_me = it.next().unwrap_or_else(|| fail("--chat needs the name you go by in the chat")),
             "--day-first" => order = Some(smriti_mcp::import::DateOrder::Dmy),
             "--month-first" => order = Some(smriti_mcp::import::DateOrder::Mdy),
@@ -629,8 +668,9 @@ fn main() {
         }
     }
     let specs = if matches!(command.as_str(), "serve" | "stdio") { hookcfg::load(hooks_file.as_deref()).unwrap_or_else(|e| fail(&e)) } else { Vec::new() };
+    let client_header = if command == "serve" { header_name(&client_header.or_else(|| std::env::var("SMRITI_CLIENT_HEADER").ok()).filter(|v| !v.trim().is_empty()).unwrap_or_else(|| DEFAULT_CLIENT_HEADER.into())).unwrap_or_else(|e| fail(&format!("--client-header: {e}"))) } else { DEFAULT_CLIENT_HEADER.to_string() };
     match command.as_str() {
-        "serve" => serve(db, addr, remote, Arc::new(specs), principal_name(principal)),
+        "serve" => serve(db, addr, remote, Arc::new(specs), principal_name(principal), client_header),
         "stdio" => stdio(db, specs, principal_name(principal)),
         "export" => export(db),
         "import" => {

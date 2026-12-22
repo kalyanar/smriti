@@ -9,6 +9,9 @@
   client id on Cloudflare, the `x-smriti-client` header (a caller-chosen label) on `smriti serve`. `smriti serve` and `smriti stdio` take
   `--principal NAME` (or `$SMRITI_PRINCIPAL`) in place of the fixed `local`. In Rust, `Ctx::client` and `Chain::with_client`. The field is absent when
   unknown, so existing hooks are unaffected. See "Who is calling" in `docs/HOOKS.md`; `docs/hook-contract.json` has a request with `client`.
+- **Configurable header name.** `smriti serve --client-header NAME` (or `$SMRITI_CLIENT_HEADER`) renames the client-label header (default `x-smriti-client`);
+  it must be an RFC 7230 token, is matched case-insensitively, and standard names (authorization, host, cookie, content-*, ...) are refused at start.
+  `docs/HOOKS.md` has a "Header names" table (it is the only custom header Smriti reads or sends).
 - The crates and the Worker package are version 0.5.2.
 
 ## 0.5.1

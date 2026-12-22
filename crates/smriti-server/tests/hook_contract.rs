@@ -334,3 +334,65 @@ fn serve_sends_principal_and_client_label() {
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The client-label header is configurable: `--client-header` / `$SMRITI_CLIENT_HEADER`, case-insensitive; the default name stops
+/// counting once another is set; a bad name stops the server at start.
+#[test]
+fn client_header_name_is_configurable() {
+    use std::process::{Command, Stdio};
+    let (url, seen) = stub(|_, _| (200, "{\"verdict\":\"allow\"}".into(), Duration::ZERO));
+    let dir = std::env::temp_dir().join(format!("smriti-serve-hdr-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = dir.join("hooks.json");
+    std::fs::write(&cfg, format!(r#"[{{"id":"who","url":"{url}","timeout_ms":2000}}]"#)).unwrap();
+    let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_remember","arguments":{"text":"Synthetic note"}}}).to_string();
+    let start = |flag: Option<&str>, env: Option<&str>| {
+        let addr = { let l = TcpListener::bind("127.0.0.1:0").unwrap(); l.local_addr().unwrap().to_string() };
+        let mut c = Command::new(env!("CARGO_BIN_EXE_smriti"));
+        c.args(["serve", "--addr", &addr, "--db"]).arg(dir.join("s.db")).arg("--hooks").arg(&cfg);
+        if let Some(f) = flag { c.args(["--client-header", f]); }
+        c.env("SMRITI_TOKEN", "test-token").env_remove("SMRITI_CLIENT_HEADER").env_remove("SMRITI_EMBED_URL").env_remove("SMRITI_CHAT_URL").env_remove("SMRITI_HOOKS");
+        if let Some(e) = env { c.env("SMRITI_CLIENT_HEADER", e); }
+        let child = c.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        (child, addr)
+    };
+    let post = |addr: &str, header: &str| -> Option<Value> {
+        for _ in 0..100 {
+            if std::net::TcpStream::connect(addr).is_ok() { break }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        seen.lock().unwrap().clear();
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        write!(s, "POST /mcp HTTP/1.1\r\nhost: x\r\nauthorization: Bearer test-token\r\ncontent-type: application/json\r\n{header}connection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+        let g = seen.lock().unwrap();
+        g.first().map(|x| x.2.clone())
+    };
+    // The default name.
+    let (mut c, addr) = start(None, None);
+    assert_eq!(post(&addr, "x-smriti-client: a1\r\n").unwrap()["client"], "a1");
+    let _ = c.kill(); let _ = c.wait();
+    // A custom name (any case, flag), the default name ignored.
+    let (mut c, addr) = start(Some("X-Agent-Id"), None);
+    assert_eq!(post(&addr, "x-agent-id: a2\r\n").unwrap()["client"], "a2");
+    assert_eq!(post(&addr, "X-AGENT-ID: a3\r\n").unwrap()["client"], "a3");
+    assert!(post(&addr, "x-smriti-client: a4\r\n").unwrap().get("client").is_none(), "the old default is ignored once a name is set");
+    let _ = c.kill(); let _ = c.wait();
+    // A custom name from the environment.
+    let (mut c, addr) = start(None, Some("x-from-env"));
+    assert_eq!(post(&addr, "x-from-env: a5\r\n").unwrap()["client"], "a5");
+    assert!(post(&addr, "x-smriti-client: a6\r\n").unwrap().get("client").is_none());
+    let _ = c.kill(); let _ = c.wait();
+    // Bad names stop the server at start.
+    for bad in ["bad name", "Authorization", "content-type", "Cookie", "host", ""] {
+        if bad.is_empty() { continue }
+        let out = Command::new(env!("CARGO_BIN_EXE_smriti")).args(["serve", "--addr", "127.0.0.1:0", "--client-header", bad, "--db"]).arg(dir.join("b.db"))
+            .env("SMRITI_TOKEN", "t").output().unwrap();
+        assert!(!out.status.success(), "{bad} was accepted");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--client-header"), "{bad}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
