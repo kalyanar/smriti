@@ -198,3 +198,21 @@ test("the optional client id reaches every remote hook request when the connecti
   await run(obj, list([entry("c", c)]), "memory_remember", { text: "y" });
   assert.ok(c.log.length >= 2 && c.log.every((l) => !("client" in l.body)), "no client: the field is not sent");
 });
+
+test("memory_search and memory_export take since, until and time_of_day on the wasm", () => {
+  const obj = makeObject();
+  const rem = (text, at) => plain(obj, "memory_remember", { text, at });
+  rem("Walk after lunch, afternoon was calm", "2026-09-10T15:30:00Z");
+  rem("Walk in the afternoon was restless", "2026-10-20T16:00:00Z");
+  rem("Walk at dawn, afternoon skipped", "2026-10-21T06:00:00Z");
+  rem("Walk afternoon dated by day only", "2026-11-02");
+  const n = (a) => plain(obj, "memory_search", { query: "afternoon walk", limit: 10, ...a }).count;
+  assert.equal(n({}), 4);
+  assert.equal(n({ since: "2026-10-01" }), 3);
+  assert.equal(n({ since: "2026-10-01", until: "2026-11-02" }), 2, "until is exclusive");
+  assert.equal(n({ time_of_day: "15:00-17:00" }), 2);
+  assert.equal(n({ since: "2026-10-01", time_of_day: "15:00-17:00" }), 1);
+  assert.equal(plain(obj, "memory_export", { since: "2026-10-01", until: "2026-10-21" }).count, 1);
+  const bad = JSON.parse(obj.call({ scopes: "smriti:read", body: rpcBody("memory_search", { query: "walk", since: "last week" }), brain: false }).body).result;
+  assert.equal(bad.isError, true);
+});

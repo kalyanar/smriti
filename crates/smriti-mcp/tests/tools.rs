@@ -567,9 +567,9 @@ fn a_number_or_a_list_as_the_answer_is_an_answer_not_an_abstention() {
 #[test]
 fn every_accepted_argument_is_in_the_schema() {
     let accepted: &[(&str, &[&str])] = &[
-        ("memory_search", &["query", "limit", "scope"]),
+        ("memory_search", &["query", "limit", "scope", "since", "until", "time_of_day"]),
         ("memory_item", &["key", "scope"]),
-        ("memory_export", &["after", "limit", "scope"]),
+        ("memory_export", &["after", "limit", "scope", "since", "until", "time_of_day"]),
         ("memory_answer", &["question", "include_unverified", "scope"]),
         ("memory_pages", &["slug"]),
         ("memory_people", &[]),
@@ -611,5 +611,52 @@ fn every_accepted_argument_is_in_the_schema() {
     }
     for n in &seen {
         assert!(known.contains(n.as_str()), "the handler reads `{n}` but no schema above lists it");
+    }
+}
+
+#[test]
+fn search_and_export_take_a_period_and_a_time_of_day() {
+    let mut db = Native::in_memory().unwrap();
+    smriti_mcp::create(&mut db).unwrap();
+    let e = E(Cell::new(1_700_000_000_000), Cell::new(0));
+    let sc = Scopes::ALL;
+    for (text, at) in [("Walk after lunch, afternoon was calm", "2026-09-10T15:30:00Z"), ("Walk in the afternoon was restless", "2026-10-20T16:00:00Z"),
+        ("Walk at dawn, afternoon skipped", "2026-10-21T06:00:00Z"), ("Walk afternoon dated by day only", "2026-11-02")] {
+        ok(&call(&mut db, &e, sc, "memory_remember", json!({"text":text,"at":at})).0);
+    }
+    let texts = |v: &Value| -> Vec<String> { let mut t: Vec<String> = ok(v)["hits"].as_array().unwrap().iter().map(|h| h["text"].as_str().unwrap().to_string()).collect(); t.sort(); t };
+    let q = |extra: Value| { let mut a = json!({"query":"afternoon walk","limit":10}); for (k, v) in extra.as_object().unwrap() { a[k] = v.clone() } a };
+    let (r, _) = call(&mut db, &e, sc, "memory_search", q(json!({})));
+    assert_eq!(texts(&r).len(), 4);
+    let (r, _) = call(&mut db, &e, sc, "memory_search", q(json!({"since":"2026-10-01"})));
+    assert_eq!(texts(&r).len(), 3, "since is inclusive and drops September");
+    let (r, _) = call(&mut db, &e, sc, "memory_search", q(json!({"since":"2026-10-01","until":"2026-11-02"})));
+    assert_eq!(texts(&r).len(), 2, "until is exclusive: the note at midnight of 2 November is out");
+    let (r, _) = call(&mut db, &e, sc, "memory_search", q(json!({"since":"2026-10-20T16:00:00Z","until":"2026-10-20T16:00:01Z"})));
+    assert_eq!(texts(&r), vec!["Walk in the afternoon was restless".to_string()]);
+    let (r, _) = call(&mut db, &e, sc, "memory_search", q(json!({"time_of_day":"15:00-17:00"})));
+    assert_eq!(texts(&r).len(), 2);
+    let (r, _) = call(&mut db, &e, sc, "memory_search", q(json!({"since":"2026-10-01","time_of_day":"15:00-17:00"})));
+    assert_eq!(texts(&r), vec!["Walk in the afternoon was restless".to_string()]);
+    let (r, _) = call(&mut db, &e, sc, "memory_search", q(json!({"time_of_day":"22:00-07:00"})));
+    assert_eq!(texts(&r).len(), 2, "a window may wrap past midnight (06:00 and the day-only 00:00)");
+    // the same limits on export
+    let (r, _) = call(&mut db, &e, sc, "memory_export", json!({"since":"2026-10-01","until":"2026-10-21"}));
+    assert_eq!(ok(&r)["count"], 1);
+    // a call's own scope still narrows, and the time limit stacks on it
+    let (r, _) = call(&mut db, &e, sc, "memory_export", json!({"since":"2026-10-01","scope":{"subjects":["nobody"]}}));
+    assert_eq!(ok(&r)["count"], 0);
+    // bad values are refused, not ignored
+    for bad in [json!({"since":"last week"}), json!({"since":"2026-11-01","until":"2026-10-01"}), json!({"time_of_day":"afternoon"}), json!({"since":5})] {
+        let (r, _) = call(&mut db, &e, sc, "memory_search", q(bad));
+        assert_eq!(r["result"]["isError"], true);
+    }
+    // the schema tells a model about them
+    let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}).to_string();
+    let (r, _) = handle(&mut db, &e, sc, &body, &mut Models::none());
+    let r: Value = serde_json::from_str(&r.unwrap()).unwrap();
+    for name in ["memory_search", "memory_export"] {
+        let t = r["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == name).unwrap();
+        for p in ["since", "until", "time_of_day"] { assert!(t["inputSchema"]["properties"][p].is_object(), "{name} {p}") }
     }
 }

@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.6.1
+
+- **Time-aware recall.** `memory_search` and `memory_export` take optional `since` (inclusive) and `until` (exclusive), ISO dates or times, and
+  `time_of_day` (a UTC window such as `15:00-17:00`; end exclusive; `22:00-02:00` wraps past midnight). They filter on the note's time: the `at` it
+  was written with, else when it was written (the `at_ms` of each hit). They are applied inside the query, before ranking and before `limit`, on
+  the keyword and the vector leg, on the local server and the Cloudflare object alike; they stack with a connection's or call's `scope`. The tool
+  descriptions tell a model to use them for "since October" and "last week" questions. A bad value is an error, not ignored. `Scope` gained
+  `since_ms`, `until_ms` and `time_of_day` (it is `Default`, so build it with `..Scope::default()`).
+  Gaps: `time_of_day` is UTC (the store has no zone setting), a note dated by a date alone sits at 00:00, and `memory_answer` does not take the
+  period arguments yet (its question can still carry the dates in words).
+- **Model compatibility.** Some OpenAI-compatible providers answer 400 to `response_format` or `temperature`. A chat call that gets a 400 naming
+  one of them is retried without it, and the role remembers (once per process on the local server; once per isolate on Cloudflare, where the
+  fields `reasoning_effort` and `chat_template_kwargs` are handled the same way), so no setting is needed. Replies were already read from the
+  first `{...}` block, so a model without JSON mode still answers.
+
 ## 0.6.0 (breaking)
 
 Smriti is a memory store with one extension mechanism: an ordered list of hooks (`before`, `in_txn`, `after`, `done`, `error`). The separate authorizer

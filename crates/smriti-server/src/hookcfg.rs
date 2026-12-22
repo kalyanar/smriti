@@ -163,7 +163,7 @@ impl Hook for HttpHook {
                     op.args = r["args"].clone();
                 }
                 if r["scope"]["subjects"].is_array() || r["scope"]["kinds"].is_array() {
-                    let s = Scope { subjects: list(&r["scope"]["subjects"]), kinds: list(&r["scope"]["kinds"]) };
+                    let s = Scope { subjects: list(&r["scope"]["subjects"]), kinds: list(&r["scope"]["kinds"]), ..Scope::default() };
                     op.scope = Some(match &op.scope { Some(c) => c.narrow(&s), None => s });
                 }
                 Verdict::Allow

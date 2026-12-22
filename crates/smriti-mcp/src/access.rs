@@ -63,7 +63,7 @@ pub fn parse_scope(v: &serde_json::Value) -> Result<Option<Scope>, String> {
             _ => Err(bad()),
         }
     };
-    Ok(Some(Scope { subjects: list("subjects")?, kinds: list("kinds")? }))
+    Ok(Some(Scope { subjects: list("subjects")?, kinds: list("kinds")?, ..Scope::default() }))
 }
 
 /// What a call runs under: the scope it may see, and (when hooks are in play) the chain and the call's state, so that the

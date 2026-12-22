@@ -62,9 +62,9 @@ note is ever executed.
 
 | Tool | Scope | What |
 |---|---|---|
-| `memory_search {query, limit?, scope?}` | read | BM25 keyword search over live notes (limit at most 10). No vectors unless a host adds an embedder |
+| `memory_search {query, limit?, scope?, since?, until?, time_of_day?}` | read | BM25 keyword search over live notes (limit at most 10). No vectors unless a host adds an embedder |
 | `memory_item {key, scope?}` | read | one note by key, with its state and whether it was replaced |
-| `memory_export {after?, limit?, scope?}` | read | notes in id order, a page at a time (cursor `after`; at most 200); live and replaced, never forgotten |
+| `memory_export {after?, limit?, scope?, since?, until?, time_of_day?}` | read | notes in id order, a page at a time (cursor `after`; at most 200); live and replaced, never forgotten |
 | `memory_answer {question, include_unverified?, scope?}` | read | one chat-model call over the best 6 notes; the answer must name the notes it rests on and may state no number they lack, else the result is `recorded:false` (not a guess). No note matches: no model call. Needs the chat role |
 | `memory_remember {text, kind?, subject?, at?, notes?}` | write | one note (or up to 100 as `notes`); returns its key. `subject` says whose note it is. No model call at write time |
 | `memory_update {key, text}` | write | replaces a note (old version kept as history under the same chain, `<key>:vN` for the new) |

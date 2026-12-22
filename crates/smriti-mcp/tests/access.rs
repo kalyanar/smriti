@@ -87,7 +87,7 @@ fn with(db: &mut Native, e: &E, h: &mut Limit, tool: &str, args: Value, models: 
     chain.push(h);
     serde_json::from_str(&handle_hooked(db, e, &mut Access::open(Scopes::ALL), &mut chain, &body(tool, args), models).0.unwrap()).unwrap()
 }
-fn scoped(subjects: &[&str]) -> Scope { Scope { subjects: Some(subjects.iter().map(|s| s.to_string()).collect()), kinds: None } }
+fn scoped(subjects: &[&str]) -> Scope { Scope { subjects: Some(subjects.iter().map(|s| s.to_string()).collect()), kinds: None, ..Scope::default() } }
 
 /// Two subjects write notes that match the same words; `ben`'s match better, so they would rank first.
 fn two_people(db: &mut Native, e: &E) -> (String, String) {

@@ -89,6 +89,12 @@ pub const OWN_SUBJECT: &str = "me";
 pub struct Scope {
     pub subjects: Option<Vec<String>>,
     pub kinds: Option<Vec<String>>,
+    /// Only notes whose time (`valid_from_ms`: the event time if the note was given one, else when it was written) is at or after this.
+    pub since_ms: Option<i64>,
+    /// Only notes whose time is before this (exclusive).
+    pub until_ms: Option<i64>,
+    /// Only notes whose time of day (UTC) is in `[start, end)` milliseconds since midnight; `start > end` wraps past midnight.
+    pub time_of_day: Option<(i64, i64)>,
 }
 impl Scope {
     /// Whether a note with this subject (empty: [`OWN_SUBJECT`]) and kind is inside.
@@ -96,6 +102,13 @@ impl Scope {
         let subject = if subject.is_empty() { OWN_SUBJECT } else { subject };
         self.subjects.as_ref().is_none_or(|v| v.iter().any(|x| x == subject))
             && self.kinds.as_ref().is_none_or(|v| v.iter().any(|x| x == kind))
+    }
+    /// Whether a note time (ms since the epoch) is inside the time limits.
+    pub fn in_window(&self, t: i64) -> bool {
+        let day = t.rem_euclid(86_400_000);
+        self.since_ms.is_none_or(|a| t >= a)
+            && self.until_ms.is_none_or(|b| t < b)
+            && self.time_of_day.is_none_or(|(a, b)| if a <= b { day >= a && day < b } else { day >= a || day < b })
     }
     /// The two scopes together: a note must be inside both. A list on one side only is kept; on both sides, the common part.
     pub fn narrow(&self, other: &Scope) -> Scope {
@@ -105,7 +118,13 @@ impl Scope {
                 (Some(a), Some(b)) => Some(a.iter().filter(|x| b.contains(x)).cloned().collect()),
             }
         }
-        Scope { subjects: both(&self.subjects, &other.subjects), kinds: both(&self.kinds, &other.kinds) }
+        Scope {
+            subjects: both(&self.subjects, &other.subjects),
+            kinds: both(&self.kinds, &other.kinds),
+            since_ms: self.since_ms.into_iter().chain(other.since_ms).max(),
+            until_ms: self.until_ms.into_iter().chain(other.until_ms).min(),
+            time_of_day: self.time_of_day.or(other.time_of_day),
+        }
     }
     /// ` AND ...` terms over a `smriti_mem_item` aliased `i`, with their parameters; empty when nothing is limited.
     pub fn clause(&self) -> (String, Vec<Sql>) {
@@ -121,6 +140,20 @@ impl Scope {
         };
         term("COALESCE(NULLIF(i.subject, ''), 'me')", &self.subjects);
         term("i.kind", &self.kinds);
+        if let Some(t) = self.since_ms {
+            sql.push_str(" AND i.valid_from_ms >= ?");
+            params.push(Sql::Int(t));
+        }
+        if let Some(t) = self.until_ms {
+            sql.push_str(" AND i.valid_from_ms < ?");
+            params.push(Sql::Int(t));
+        }
+        if let Some((a, b)) = self.time_of_day {
+            let day = "(((i.valid_from_ms % 86400000) + 86400000) % 86400000)";
+            sql.push_str(&if a <= b { format!(" AND {day} >= ? AND {day} < ?") } else { format!(" AND ({day} >= ? OR {day} < ?)") });
+            params.push(Sql::Int(a));
+            params.push(Sql::Int(b));
+        }
         (sql, params)
     }
 }
@@ -948,7 +981,7 @@ fn search_inner(
         if !sections.contains(&item.section.as_str()) {
             continue;
         }
-        if scope.is_some_and(|sc| !sc.allows(&item.subject, &item.kind)) {
+        if scope.is_some_and(|sc| !sc.allows(&item.subject, &item.kind) || !sc.in_window(item.valid_from_ms)) {
             continue;
         }
         let keyword_rank = kw.iter().position(|x| x.0 == id);

@@ -116,16 +116,30 @@ function chatRole(env, role = "chat") {
 
 /// The chat role: an OpenAI-compatible endpoint (SMRITI_CHAT_URL, SMRITI_CHAT_MODEL, secret SMRITI_CHAT_KEY), else a Workers
 /// AI binding (`AI`) with SMRITI_CHAT_MODEL, else off (undefined). `role` "brain" reads the brain's settings (see chatRole).
+const refusedFields = new Map(); // endpoint and model -> request fields it refused
+const REFUSABLE = ["temperature", "response_format", "reasoning_effort", "chat_template_kwargs"];
 async function chatText(env, messages, maxTokens = 400, extras = {}, role = "chat") {
   const { url, key, model } = chatRole(env, role);
   if (!model) return undefined;
   try {
     if (url) {
-      const r = await fetch(`${url.replace(/\/$/, "")}/chat/completions`, { method: "POST", signal: AbortSignal.timeout(60000),
-        headers: { "content-type": "application/json", ...(key ? { authorization: `Bearer ${key}` } : {}) },
-        body: JSON.stringify({ model, messages, stream: false, temperature: 0, max_tokens: maxTokens, ...extras }) });
-      if (!r.ok) throw new Error(`chat ${r.status}`);
-      return (await r.json()).choices?.[0]?.message?.content ?? "";
+      // Some OpenAI-compatible providers refuse a field (temperature, or one of the "no thinking" extras) with a 400 that names it:
+      // retry without that field, and remember it for this endpoint and model, so the failed call happens once per isolate.
+      const memo = `${url}\u0001${model}`;
+      const dropped = (refusedFields.get(memo) ?? new Set());
+      for (;;) {
+        const body = { model, messages, stream: false, temperature: 0, max_tokens: maxTokens, ...extras };
+        for (const f of dropped) delete body[f];
+        const r = await fetch(`${url.replace(/\/$/, "")}/chat/completions`, { method: "POST", signal: AbortSignal.timeout(60000),
+          headers: { "content-type": "application/json", ...(key ? { authorization: `Bearer ${key}` } : {}) }, body: JSON.stringify(body) });
+        if (r.status === 400) {
+          const said = (await r.text()).toLowerCase();
+          const f = REFUSABLE.find((k) => k in body && said.includes(k));
+          if (f) { dropped.add(f); refusedFields.set(memo, dropped); console.log(`chat: endpoint refused ${f}; retrying without it`); continue; }
+        }
+        if (!r.ok) throw new Error(`chat ${r.status}`);
+        return (await r.json()).choices?.[0]?.message?.content ?? "";
+      }
     }
     if (env.AI) { // Workers AI answers `{response}` or, for newer models, an OpenAI-style `{choices}`
       const opts = { messages, temperature: 0, max_tokens: maxTokens, ...extras }; // extras: the shared "no thinking" fields for this model

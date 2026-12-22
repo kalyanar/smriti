@@ -189,7 +189,7 @@ fn a_hook_cannot_retarget_a_call_or_widen_its_scope() {
     let mut w = Widen;
     let mut hs: [&mut dyn Hook; 1] = [&mut w];
     let mut c = chain(&mut hs);
-    let mut a = Access { scopes: Scopes::ALL, scope: Some(Scope { subjects: Some(vec!["ana".into()]), kinds: None }) };
+    let mut a = Access { scopes: Scopes::ALL, scope: Some(Scope { subjects: Some(vec!["ana".into()]), kinds: None, ..Scope::default() }) };
     let r: Value = serde_json::from_str(&handle_hooked(&mut d, &e, &mut a, &mut c, &body("memory_search", json!({"query":"note"})), &mut Models::none()).0.unwrap()).unwrap();
     assert_eq!(ok(&r)["count"], 1);
 }
@@ -284,7 +284,7 @@ fn a_plain_hook_can_do_access_control() {
     impl Hook for Limits {
         fn before(&mut self, cx: &mut Ctx, op: &mut Op) -> Verdict {
             self.seen.borrow_mut().push(format!("before {} {} {}", cx.principal, op.name, op.targets.first().map_or("", |t| t.subject.as_str())));
-            op.scope = Some(Scope { subjects: Some(vec!["ana".into()]), kinds: None });
+            op.scope = Some(Scope { subjects: Some(vec!["ana".into()]), kinds: None, ..Scope::default() });
             if op.targets.iter().any(|t| t.kind == "secret") { Verdict::Deny("no".into()) } else { Verdict::Allow }
         }
         fn in_txn(&mut self, _: &Ctx, op: &Op, _: &mut dyn smriti_memory::Db) -> Result<(), String> { self.seen.borrow_mut().push(format!("in_txn {}", op.name)); Ok(()) }

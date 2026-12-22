@@ -127,9 +127,9 @@ Fourteen tools, one copy of the code on both hosts. Scope is what the sign-in mu
 | `memory_remember` | write | `text`, `kind`, `subject`, `at`, `notes` | Store a note. `subject` says whose note it is (lowercase letters, digits, `.`, `-`, `_`; default `me`). `notes`: up to 100 notes at once, each with `text*`, `kind`, `subject`, `at`. |
 | `memory_update` | write | `key*`, `text*` | Replace a note's text; the old version stays as history. |
 | `memory_forget` | write | `key*` | Destroy a note and every older version; only a tombstone key remains. |
-| `memory_search` | read | `query*`, `limit`, `scope` | Best matches by keyword (and by meaning with an embedding model). |
+| `memory_search` | read | `query*`, `limit`, `scope`, `since`, `until`, `time_of_day` | Best matches by keyword (and by meaning with an embedding model). `since` (inclusive) and `until` (exclusive) are ISO dates or times and limit the search to a period ("since October", "last week"); `time_of_day` ("15:00-17:00", UTC) to a part of the day. A note's time is its `at` if it was given one, else when it was written. |
 | `memory_item` | read | `key*`, `scope` | One note with its state, and the key that replaced it. |
-| `memory_export` | read | `after`, `limit`, `scope` | Every note, a page at a time (`next` is the following `after`). |
+| `memory_export` | read | `after`, `limit`, `scope`, `since`, `until`, `time_of_day` | Every note, a page at a time (`next` is the following `after`). |
 | `memory_answer` | read | `question*`, `include_unverified`, `scope` | Cited answer from your notes; "not recorded" when unsupported. Needs a chat model. |
 | `memory_pages` | read | `slug` | The brain's pages (people, you, a profile); with a slug, one page in full. |
 | `memory_people` | read | none | People the brain knows, with how many notes name each. |
@@ -196,6 +196,8 @@ default is a Workers AI model in your own account.
 | chat | cited answers (`memory_answer`) | `SMRITI_CHAT_URL` / `_MODEL` / `_KEY` | no answers; notes are still stored and found |
 | brain | reads notes into facts, pages and contradictions | `SMRITI_BRAIN_URL` / `_MODEL` / `_KEY` | uses the chat settings |
 | brain switch | | `SMRITI_BRAIN=off` | on; off keeps search and cited answers |
+
+A provider that rejects `response_format` or `temperature` with a 400 is handled without a setting: the call is retried once without the field it names, and the role remembers it.
 
 So the brain can run on a cheap model while answers use a better one, or the reverse. On Cloudflare, `./deploy.sh` sets the
 keys as Worker secrets:
