@@ -1,27 +1,36 @@
 //! Lifecycle hooks: an ordered list of listeners that every operation passes through. A hook is one object with optional
-//! methods (each has a no-op default), so one value can authorize, rewrite, filter, charge, audit and notify.
+//! methods (each has a no-op default), so one value can restrict, rewrite, filter, audit and notify.
 //!
 //! One call (a `tools/call`) goes through five stages:
 //!
 //! 1. **`before`**, in list order, each hook seeing the earlier hooks' changes. A hook may allow, deny (with a reason) or change
 //!    the input ([`Op::args`]) and narrow the call's [`Scope`]. The first deny stops the chain, and every hook that had already
-//!    allowed is told `done(NoEffect)`, so nobody is left charged for a call that was refused. A hook may not change what the call
+//!    allowed is told `done(NoEffect)`, so no hook is left waiting for a call that was refused. A hook may not change what the call
 //!    is about (its targets) or widen its scope; the call is refused if it does.
 //! 2. **`in_txn`**, for a write, inside the write's own storage transaction after the write itself. Every hook runs; any `Err`
 //!    (from a fail-closed hook) rolls the whole write back. Only code running in the same process can join the transaction.
 //! 3. **`after`**, in list order, on what the call is about to return (notes only). It can only remove notes or redact their text;
 //!    anything it adds or retargets is dropped.
-//! 4. **`done`**, once the call is over, with [`Outcome::Effect`] or [`Outcome::NoEffect`]. It reacts; it cannot change the reply.
+//! 4. **`done`**, once the call is over, with [`Outcome::Effect`] (it ran and finished) or [`Outcome::NoEffect`] (it failed, or a
+//!    later hook refused it). It reacts; it cannot change the reply.
 //! 5. **`error`**, before `done(NoEffect)`, when the call failed after it was allowed.
 //!
 //! A hook picks the operations it listens to with [`Hook::ops`] and what happens when it cannot answer with [`Hook::failure`].
-//! With an empty list nothing here runs and every tool behaves exactly as before. [`authorizer`] turns an old-style
-//! [`Authorizer`](crate::authz::Authorizer) into a hook. Ready-made examples are in [`examples`].
-use crate::authz::{Authorizer, Decision, Outcome, Target};
+//! With an empty list nothing here runs and every tool behaves exactly as before. Ready-made examples are in [`examples`].
+use crate::access::Target;
 use smriti_memory::{Db, MemoryError};
 pub use smriti_memory::store::Scope;
 use serde_json::Value;
 use std::collections::BTreeSet;
+
+/// How a call ended, as `done` is told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The call ran and finished.
+    Effect,
+    /// The call failed, or a later hook refused it: nothing happened.
+    NoEffect,
+}
 
 /// What one hook listens to: every operation, or only the tools it names (`memory_remember` or just `remember`).
 /// `"writes"` and `"reads"` stand for the groups of write and read tools.
@@ -439,79 +448,6 @@ fn narrow_only(old: &Output, new: &mut Output) {
     new.notes.retain(|n| old.notes.iter().any(|o| o.key == n.key && o.kind == n.kind && o.subject == n.subject) && seen.insert(n.key.clone()));
 }
 
-/// An old-style [`Authorizer`] as a hook: `scope` and `check` run in `before`, `commit` in `in_txn`, `allow_result` in `after`
-/// (for `memory_answer`), and `settle` in `done`. The authorizer sees exactly the calls it saw before hooks existed.
-pub fn authorizer<A: Authorizer>(a: A) -> impl Hook {
-    AuthorizerHook { a, scope_asked: false, scope: None }
-}
-/// [`authorizer`] for a connection whose scope was already fetched (`Access::connect` did it).
-pub(crate) fn connected<A: Authorizer>(a: A) -> impl Hook {
-    AuthorizerHook { a, scope_asked: true, scope: None }
-}
-struct AuthorizerHook<A> {
-    a: A,
-    scope_asked: bool,
-    scope: Option<Scope>,
-}
-impl<A: Authorizer> Hook for AuthorizerHook<A> {
-    fn before(&mut self, cx: &mut Ctx, op: &mut Op) -> Verdict {
-        if !self.scope_asked {
-            match self.a.scope(&cx.principal) {
-                Ok(s) if s.subjects.is_some() || s.kinds.is_some() => self.scope = Some(s),
-                Ok(_) => {}
-                Err(e) => return Verdict::Deny(e),
-            }
-            self.scope_asked = true;
-        }
-        if let Some(s) = &self.scope {
-            op.scope = Some(match &op.scope { Some(c) => c.narrow(s), None => s.clone() });
-        }
-        // Every target is asked, even after a denial (a planner needs to see them all); the first denial is the answer.
-        let (mut allowed_any, mut denied) = (false, None);
-        for t in &op.targets {
-            match self.a.check(&cx.request_id, &op.name, &t.as_target()) {
-                Decision::Allow => allowed_any = true,
-                Decision::Deny(r) => {
-                    denied.get_or_insert(r);
-                }
-            }
-        }
-        if op.targets.is_empty() {
-            match self.a.check(&cx.request_id, &op.name, &Target::NONE) {
-                Decision::Allow => allowed_any = true,
-                Decision::Deny(r) => denied = Some(r),
-            }
-        }
-        match denied {
-            None => Verdict::Allow,
-            Some(r) => {
-                // One of several targets was allowed: that charge is released here, because the chain only releases earlier hooks.
-                if allowed_any {
-                    self.a.settle(&cx.request_id, Outcome::NoEffect);
-                }
-                Verdict::Deny(r)
-            }
-        }
-    }
-    fn in_txn(&mut self, cx: &Ctx, op: &Op, db: &mut dyn Db) -> Result<(), String> {
-        if op.targets.is_empty() {
-            return self.a.commit(&cx.request_id, &op.name, &Target::NONE, db);
-        }
-        for t in &op.targets {
-            self.a.commit(&cx.request_id, &op.name, &t.as_target(), db)?;
-        }
-        Ok(())
-    }
-    fn after(&mut self, cx: &Ctx, out: &mut Output) {
-        if out.op == "memory_answer" {
-            out.notes.retain(|n| self.a.allow_result(&cx.request_id, "memory_answer", &Target { kind: &n.kind, subject: &n.subject, id: &n.key }));
-        }
-    }
-    fn done(&mut self, cx: &Ctx, outcome: Outcome) {
-        self.a.settle(&cx.request_id, outcome);
-    }
-}
-
 /// What a message would do, without running anything: for every call that reaches its `before`, its position, name, arguments
 /// and targets (each is then refused, so nothing is read out or written). A host that must fetch its hooks' answers
 /// asynchronously (the Cloudflare object) plans first, fetches, then runs the message with a [`Preset`].
@@ -537,7 +473,7 @@ pub fn plan_addon(db: &mut dyn Db, env: &dyn crate::Env, scope: Option<Scope>, s
     let mut p = Planner(Vec::new());
     let mut chain = Chain::new("");
     chain.push(&mut p);
-    crate::handle_hooked_addon(db, env, &mut crate::authz::Access { scopes, scope, authorizer: None }, &mut chain, addon, body, models);
+    crate::handle_hooked_addon(db, env, &mut crate::access::Access { scopes, scope }, &mut chain, addon, body, models);
     drop(chain);
     p.0
 }

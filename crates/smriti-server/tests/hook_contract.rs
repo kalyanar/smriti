@@ -1,7 +1,7 @@
 //! The remote hook wire contract (docs/HOOKS.md, "Remote hook contract") against the fixture docs/hook-contract.json: a stub
 //! hook service on a local port records what it is sent and answers with the fixture's replies. Synthetic notes only.
 use serde_json::{Value, json};
-use smriti_mcp::authz::Access;
+use smriti_mcp::access::Access;
 use smriti_mcp::hooks::Chain;
 use smriti_mcp::{Env, Models, Scopes, handle_hooked};
 use smriti_memory::native::Native;

@@ -1,4 +1,4 @@
-// Local test of the hooks path (hooks.mjs + the object's wasm), with stub remote hooks and a stub authorizer, synthetic notes only.
+// Local test of the hooks path (hooks.mjs + the object's wasm), with stub remote hooks, synthetic notes only.
 // Run: SMRITI_WASM=<smriti_cloud.wasm> node --test test/*.test.mjs
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -145,37 +145,34 @@ test("done cannot change the reply, and /error comes before /done when the call 
   assert.match(h.log[1].body.error, /Only a live note/);
 });
 
-test("kind: authorizer keeps /scope, /check, /filter and /settle, next to a generic hook", async () => {
+test("a plain hook can do access control: before narrows the scope (before ranking and limit) and denies, after filters, done reports", async () => {
   const obj = makeObject();
-  plain(obj, "memory_remember", { text: "ana tea", subject: "ana" });
-  plain(obj, "memory_remember", { text: "ben tea", subject: "ben" });
-  const seen = [];
-  const az = { async fetch(url, init) {
-    const path = new URL(url).pathname, body = JSON.parse(init.body);
-    seen.push([path, body.effect ?? body.target?.kind ?? ""]);
-    const r = (o) => new Response(JSON.stringify(o));
-    if (path === "/scope") return r({ subjects: ["ana"] });
-    if (path === "/check") return r(body.target.kind === "secret" ? { decision: "deny", reason: "policy" } : { decision: "allow" });
-    return r({});
-  } };
-  const h = hook();
-  const hooks = hooksOf({ SMRITI_HOOKS: JSON.stringify([{ id: "authz", kind: "authorizer", binding: "AZ" }, { id: "audit", binding: "AUDIT" }]), AZ: az, AUDIT: h.binding });
-  let { out } = await run(obj, hooks, "memory_search", { query: "tea" });
-  assert.equal(result(out).structuredContent.count, 1, "the authorizer's scope narrowed the read");
-  assert.deepEqual(h.log[0].body.op.scope ?? null, null);
+  const a = plain(obj, "memory_remember", { text: "ana tea order, one pot", subject: "ana" });
+  const b = plain(obj, "memory_remember", { text: "ben tea tea tea tea order", subject: "ben" });
+  const h = hook({
+    "/before": (body) => (body.op.targets.some((t) => t.kind === "secret") ? { verdict: "deny", reason: "policy" } : { verdict: "allow", scope: { subjects: ["ana"] } }),
+  });
+  const hooks = list([entry("access", h)]);
+  let { out } = await run(obj, hooks, "memory_search", { query: "tea", limit: 1 });
+  assert.equal(result(out).structuredContent.count, 1);
+  assert.equal(result(out).structuredContent.hits[0].key, a.key);
+  ({ out } = await run(obj, hooks, "memory_item", { key: b.key }));
+  assert.equal(result(out).isError, true, "a note outside the scope looks missing");
+  ({ out } = await run(obj, hooks, "memory_export", {}));
+  assert.equal(result(out).structuredContent.count, 1);
   ({ out } = await run(obj, hooks, "memory_remember", { text: "x", kind: "secret", subject: "ana" }));
   assert.match(result(out).content[0].text, /Not allowed: policy/);
-  assert.equal(h.log.filter((l) => l.path === "/before").length, 1, "the hook after a denying authorizer is not asked");
-  assert.deepEqual(seen.map((s) => s[0]), ["/scope", "/check", "/settle", "/scope", "/check"]);
+  assert.equal(count(obj), 2, "the denied write stored nothing");
+  const done = h.log.filter((l) => l.path === "/done");
+  assert.deepEqual(done.map((l) => l.body.outcome), ["effect", "no_effect", "effect"], "search, the missing item, export; the denied write is never told done");
 });
 
-test("the old single-authorizer config is a list of one entry and takes the old path", async () => {
+test("the removed authorizer configuration fails with a pointer to the migration note", async () => {
   assert.deepEqual(hooksOf({}), []);
-  const az = { async fetch() { return new Response(JSON.stringify({ decision: "allow" })); } };
-  const l = hooksOf({ SMRITI_AUTHORIZER: az });
-  assert.equal(l.length, 1);
-  assert.equal(l[0].kind, "authorizer");
-  assert.equal(l[0].legacy, true);
+  const az = { async fetch() { return new Response("{}"); } };
+  assert.throws(() => hooksOf({ SMRITI_AUTHORIZER: az }), /removed in 0\.6\.0.*CHANGELOG\.md/);
+  assert.throws(() => hooksOf({ SMRITI_AUTHORIZER_URL: "https://example.org" }), /removed in 0\.6\.0.*CHANGELOG\.md/);
+  assert.throws(() => hooksOf({ SMRITI_HOOKS: JSON.stringify([{ id: "x", kind: "authorizer", binding: "AZ" }]), AZ: az }), /"authorizer" was removed in 0\.6\.0.*CHANGELOG\.md/);
   assert.throws(() => hooksOf({ SMRITI_HOOKS: "[{\"id\":\"x\"}]" }), /binding or url/);
   assert.throws(() => hooksOf({ SMRITI_HOOKS: "[{\"id\":\"x\",\"binding\":\"NOPE\"}]" }), /no service binding/);
 });

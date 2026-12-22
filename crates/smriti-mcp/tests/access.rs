@@ -1,11 +1,11 @@
-//! The authorizer port, with a stub authorizer and synthetic notes only.
+//! Scopes and plain hooks that limit what a call sees or does, with synthetic notes only.
 use smriti_memory::native::Native;
 use smriti_memory::{Db as _, Embedder, Kind, MemoryError};
 use serde_json::{Value, json};
-use smriti_mcp::authz::{Access, Authorizer, Asked, Decided, Decision, Outcome, Planned, Scope, Target};
-use smriti_mcp::{Chat, Env, Models, Scopes, handle, handle_with};
+use smriti_mcp::access::{Access, Scope};
+use smriti_mcp::hooks::{Chain, Ctx, Hook, Op, Outcome, Output, Verdict};
+use smriti_mcp::{Chat, Env, Models, Scopes, handle, handle_hooked, handle_with};
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
 use std::rc::Rc;
 
 struct E(Cell<i64>, Cell<u8>);
@@ -17,7 +17,7 @@ fn env() -> E { E(Cell::new(1_700_000_000_000), Cell::new(0)) }
 fn db() -> Native {
     let mut d = Native::in_memory().unwrap();
     smriti_mcp::create(&mut d).unwrap();
-    d.exec("CREATE TABLE charge(rid TEXT)", &[]).unwrap();
+    d.exec("CREATE TABLE audit(rid TEXT)", &[]).unwrap();
     d
 }
 fn body(tool: &str, args: Value) -> String {
@@ -29,48 +29,63 @@ fn plain(db: &mut Native, e: &E, tool: &str, args: Value) -> Value {
 fn ok(v: &Value) -> &Value { assert_eq!(v["result"]["isError"], false, "{v}"); &v["result"]["structuredContent"] }
 fn failed(v: &Value) -> String { assert_eq!(v["result"]["isError"], true, "{v}"); v["result"]["content"][0]["text"].as_str().unwrap().to_string() }
 
-/// What the stub saw, shared so the test can read it while the stub is borrowed by the call.
+/// What the hook saw, shared so the test can read it while the hook is borrowed by the call.
 #[derive(Default)]
 struct Log {
-    checks: Vec<(String, String, String, String, String)>, // request id, action, kind, subject, id
-    settled: Vec<(String, Outcome)>,
-    commits: Vec<String>,
-    asked_results: Vec<String>,
+    before: Vec<(String, String, String, String, String)>, // request id, op, kind, subject, id
+    done: Vec<(String, Outcome)>,
+    in_txn: Vec<String>,
+    after_keys: Vec<String>,
 }
-/// Denies a kind, hides one note id from `allow_result`, can fail its `commit`, and charges a counter inside the transaction.
-struct Stub {
+/// A plain hook that limits a call: narrows the scope, denies a kind or subject, hides one note id from `after`, can fail its
+/// `in_txn`, and writes a row into the same store inside the transaction.
+struct Limit {
     log: Rc<RefCell<Log>>,
     deny_kind: Option<&'static str>,
     deny_subject: Option<&'static str>,
     hide: Option<String>,
-    fail_commit: bool,
-    scope: Scope,
+    fail_in_txn: bool,
+    scope: Option<Scope>,
 }
-impl Stub {
-    fn new(log: &Rc<RefCell<Log>>) -> Stub {
-        Stub { log: log.clone(), deny_kind: None, deny_subject: None, hide: None, fail_commit: false, scope: Scope::default() }
-    }
-}
-impl Authorizer for Stub {
-    fn scope(&mut self, _principal: &str) -> Result<Scope, String> { Ok(self.scope.clone()) }
-    fn check(&mut self, rid: &str, action: &str, t: &Target) -> Decision {
-        self.log.borrow_mut().checks.push((rid.into(), action.into(), t.kind.into(), t.subject.into(), t.id.into()));
-        if self.deny_kind == Some(t.kind) || self.deny_subject == Some(t.subject) { Decision::Deny("policy".into()) } else { Decision::Allow }
-    }
-    fn commit(&mut self, rid: &str, _action: &str, _t: &Target, db: &mut dyn smriti_memory::Db) -> Result<(), String> {
-        // The charge is a row in the same store, written inside the same transaction as the note.
-        db.exec("INSERT INTO charge(rid) VALUES(?)", &[rid.into()]).map_err(|e| e.to_string())?;
-        self.log.borrow_mut().commits.push(rid.into());
-        if self.fail_commit { Err("charge refused".into()) } else { Ok(()) }
-    }
-    fn settle(&mut self, rid: &str, outcome: Outcome) { self.log.borrow_mut().settled.push((rid.into(), outcome)) }
-    fn allow_result(&mut self, _rid: &str, _action: &str, t: &Target) -> bool {
-        self.log.borrow_mut().asked_results.push(t.id.into());
-        self.hide.as_deref() != Some(t.id)
+impl Limit {
+    fn new(log: &Rc<RefCell<Log>>) -> Limit {
+        Limit { log: log.clone(), deny_kind: None, deny_subject: None, hide: None, fail_in_txn: false, scope: None }
     }
 }
-fn with(db: &mut Native, e: &E, a: &mut Access, tool: &str, args: Value, models: &mut Models) -> Value {
-    serde_json::from_str(&handle_with(db, e, a, &body(tool, args), models).0.unwrap()).unwrap()
+impl Hook for Limit {
+    fn before(&mut self, cx: &mut Ctx, op: &mut Op) -> Verdict {
+        let mut denied = false;
+        for t in &op.targets {
+            self.log.borrow_mut().before.push((cx.request_id.clone(), op.name.clone(), t.kind.clone(), t.subject.clone(), t.id.clone()));
+            denied |= self.deny_kind == Some(t.kind.as_str()) || self.deny_subject == Some(t.subject.as_str());
+        }
+        if op.targets.is_empty() {
+            self.log.borrow_mut().before.push((cx.request_id.clone(), op.name.clone(), String::new(), String::new(), String::new()));
+        }
+        if let Some(s) = &self.scope {
+            op.scope = Some(match &op.scope { Some(c) => c.narrow(s), None => s.clone() });
+        }
+        if denied { Verdict::Deny("policy".into()) } else { Verdict::Allow }
+    }
+    fn in_txn(&mut self, cx: &Ctx, _op: &Op, db: &mut dyn smriti_memory::Db) -> Result<(), String> {
+        // The row is written in the same store, inside the same transaction as the note.
+        db.exec("INSERT INTO audit(rid) VALUES(?)", &[cx.request_id.as_str().into()]).map_err(|e| e.to_string())?;
+        self.log.borrow_mut().in_txn.push(cx.request_id.clone());
+        if self.fail_in_txn { Err("refused".into()) } else { Ok(()) }
+    }
+    fn after(&mut self, _cx: &Ctx, out: &mut Output) {
+        for n in &out.notes {
+            self.log.borrow_mut().after_keys.push(n.key.clone());
+        }
+        out.notes.retain(|n| self.hide.as_deref() != Some(n.key.as_str()));
+    }
+    fn done(&mut self, cx: &Ctx, outcome: Outcome) { self.log.borrow_mut().done.push((cx.request_id.clone(), outcome)) }
+}
+/// One call through the hook (and through a connection scope, when one is given).
+fn with(db: &mut Native, e: &E, h: &mut Limit, tool: &str, args: Value, models: &mut Models) -> Value {
+    let mut chain = Chain::new("p");
+    chain.push(h);
+    serde_json::from_str(&handle_hooked(db, e, &mut Access::open(Scopes::ALL), &mut chain, &body(tool, args), models).0.unwrap()).unwrap()
 }
 fn scoped(subjects: &[&str]) -> Scope { Scope { subjects: Some(subjects.iter().map(|s| s.to_string()).collect()), kinds: None } }
 
@@ -115,9 +130,8 @@ fn out_of_scope_notes_are_never_returned_or_counted() {
     let (mut d, e) = (db(), env());
     let (ana, ben) = two_people(&mut d, &e);
     let log = Rc::new(RefCell::new(Log::default()));
-    let mut stub = Stub::new(&log);
-    stub.scope = scoped(&["ana"]);
-    let mut a = Access::connect(Scopes::ALL, "principal-1", &mut stub).unwrap();
+    let mut a = Limit::new(&log);
+    a.scope = Some(scoped(&["ana"]));
     let mut m = Models::none();
     // search with limit 1: ben's notes would rank first, and must not take the slot
     let r = with(&mut d, &e, &mut a, "memory_search", json!({"query":"tea","limit":1}), &mut m);
@@ -202,67 +216,64 @@ impl Chat for Spy {
     }
 }
 #[test]
-fn answer_never_sees_out_of_scope_or_refused_notes() {
+fn answer_never_sees_out_of_scope_or_filtered_notes() {
     let (mut d, e) = (db(), env());
     let (ana, _) = two_people(&mut d, &e);
     let seen = Rc::new(RefCell::new(String::new()));
     let log = Rc::new(RefCell::new(Log::default()));
     // by scope
-    let mut stub = Stub::new(&log);
-    stub.scope = scoped(&["ana"]);
-    let mut a = Access::connect(Scopes::ALL, "p", &mut stub).unwrap();
+    let mut a = Limit::new(&log);
+    a.scope = Some(scoped(&["ana"]));
     let mut chat = Spy(seen.clone());
     let mut m = Models { embed: None, chat: Some(&mut chat), dim: 0, brain: true, floor: None };
     with(&mut d, &e, &mut a, "memory_answer", json!({"question":"what is the tea order"}), &mut m);
     let prompt = seen.borrow().clone();
     assert!(prompt.contains("one pot of tea"), "{prompt}");
     assert!(!prompt.contains("everyone") && !prompt.contains("again"), "{prompt}");
-    // by the per-result hook: the authorizer hides ana's note
+    // by the hook's `after`: it hides ana's note
     seen.borrow_mut().clear();
     let log2 = Rc::new(RefCell::new(Log::default()));
-    let mut stub = Stub::new(&log2);
-    stub.hide = Some(ana.clone());
-    let mut a = Access::connect(Scopes::ALL, "p", &mut stub).unwrap();
+    let mut a = Limit::new(&log2);
+    a.hide = Some(ana.clone());
     let mut chat = Spy(seen.clone());
     let mut m = Models { embed: None, chat: Some(&mut chat), dim: 0, brain: true, floor: None };
     with(&mut d, &e, &mut a, "memory_answer", json!({"question":"what is the tea order"}), &mut m);
     let prompt = seen.borrow().clone();
     assert!(!prompt.contains("one pot of tea"), "a hidden note reached the model: {prompt}");
     assert!(prompt.contains("everyone"), "{prompt}");
-    assert!(log2.borrow().asked_results.contains(&ana), "the hook was asked about each note");
+    assert!(log2.borrow().after_keys.contains(&ana), "the hook was asked about each note");
     // export is not routed through the answer hook, but is still scoped
-    assert_eq!(log2.borrow().settled.last().unwrap().1, Outcome::Effect);
+    assert_eq!(log2.borrow().done.last().unwrap().1, Outcome::Effect);
 }
 
 #[test]
-fn deny_blocks_the_write_and_is_not_settled() {
+fn deny_blocks_the_write_and_is_not_done() {
     let (mut d, e) = (db(), env());
     let log = Rc::new(RefCell::new(Log::default()));
-    let mut stub = Stub::new(&log);
-    stub.deny_kind = Some("secret");
-    let mut a = Access::connect(Scopes::ALL, "p", &mut stub).unwrap();
+    let mut a = Limit::new(&log);
+    a.deny_kind = Some("secret");
     let mut m = Models::none();
     let r = with(&mut d, &e, &mut a, "memory_remember", json!({"text":"classified","kind":"secret"}), &mut m);
     assert!(failed(&r).contains("Not allowed: policy"));
     assert_eq!(ok(&plain(&mut d, &e, "memory_export", json!({})))["count"], 0, "nothing was written");
-    assert!(log.borrow().settled.is_empty(), "a denied call was never charged, so nothing is settled");
-    assert!(log.borrow().commits.is_empty());
+    assert!(log.borrow().done.is_empty(), "a denied call never ran, so `done` is not called for it");
+    assert!(log.borrow().in_txn.is_empty());
     // a batch with one refused target writes none of its notes
     let r = with(&mut d, &e, &mut a, "memory_remember", json!({"notes":[{"text":"fine"},{"text":"classified too","kind":"secret"}]}), &mut m);
     assert!(failed(&r).contains("Not allowed"));
     assert_eq!(ok(&plain(&mut d, &e, "memory_export", json!({})))["count"], 0);
-    // an allowed kind goes through, is checked with its kind and subject, and settles as an effect
+    // an allowed kind goes through, is checked with its kind and subject, and ends as an effect
     let r = with(&mut d, &e, &mut a, "memory_remember", json!({"text":"fine","subject":"ana"}), &mut m);
     let key = ok(&r)["key"].as_str().unwrap().to_string();
     let l = log.borrow();
-    let c = l.checks.last().unwrap();
+    let c = l.before.last().unwrap();
     assert_eq!((c.1.as_str(), c.2.as_str(), c.3.as_str(), c.4.as_str()), ("memory_remember", "note", "ana", ""));
-    assert_eq!(l.settled.last().unwrap().1, Outcome::Effect);
+    assert_eq!(l.done.last().unwrap().1, Outcome::Effect);
     drop(l);
     // a read of a note is checked with that note's own kind and subject
     with(&mut d, &e, &mut a, "memory_item", json!({"key":key}), &mut m);
     let l = log.borrow();
-    let c = l.checks.last().unwrap();
+    let c = l.before.last().unwrap();
     assert_eq!((c.1.as_str(), c.2.as_str(), c.3.as_str(), c.4.as_str()), ("memory_item", "note", "ana", key.as_str()));
 }
 
@@ -271,9 +282,8 @@ fn deny_by_subject_blocks_update_and_forget() {
     let (mut d, e) = (db(), env());
     let (_, ben) = two_people(&mut d, &e);
     let log = Rc::new(RefCell::new(Log::default()));
-    let mut stub = Stub::new(&log);
-    stub.deny_subject = Some("ben");
-    let mut a = Access::connect(Scopes::ALL, "p", &mut stub).unwrap();
+    let mut a = Limit::new(&log);
+    a.deny_subject = Some("ben");
     let mut m = Models::none();
     assert!(failed(&with(&mut d, &e, &mut a, "memory_update", json!({"key":ben,"text":"changed"}), &mut m)).contains("Not allowed"));
     assert!(failed(&with(&mut d, &e, &mut a, "memory_forget", json!({"key":ben}), &mut m)).contains("Not allowed"));
@@ -281,59 +291,56 @@ fn deny_by_subject_blocks_update_and_forget() {
 }
 
 #[test]
-fn settle_is_no_effect_on_failure_and_a_failed_commit_undoes_the_write() {
+fn done_is_no_effect_on_failure_and_a_failed_in_txn_undoes_the_write() {
     let (mut d, e) = (db(), env());
     let r = plain(&mut d, &e, "memory_remember", json!({"text":"to be forgotten"}));
     let key = ok(&r)["key"].as_str().unwrap().to_string();
     plain(&mut d, &e, "memory_forget", json!({"key":key}));
     let log = Rc::new(RefCell::new(Log::default()));
-    let mut stub = Stub::new(&log);
-    let mut a = Access::connect(Scopes::ALL, "p", &mut stub).unwrap();
+    let mut a = Limit::new(&log);
     let mut m = Models::none();
-    // checked and allowed, then the tool fails (a forgotten note cannot be updated): released
+    // allowed, then the tool fails (a forgotten note cannot be updated): done says no effect
     let r = with(&mut d, &e, &mut a, "memory_update", json!({"key":key,"text":"again"}), &mut m);
     assert!(failed(&r).contains("Only a live note"));
-    assert_eq!(log.borrow().settled.last().unwrap().1, Outcome::NoEffect);
-    assert_eq!(log.borrow().commits.len(), 0, "no commit when the write failed");
-    drop(a);
-    // the charge failing inside the transaction undoes the note and the charge row, and releases
-    let mut stub = Stub::new(&log);
-    stub.fail_commit = true;
-    let mut a = Access::connect(Scopes::ALL, "p", &mut stub).unwrap();
+    assert_eq!(log.borrow().done.last().unwrap().1, Outcome::NoEffect);
+    assert_eq!(log.borrow().in_txn.len(), 0, "no in_txn when the write failed");
+    // the hook failing inside the transaction undoes the note and its row, and done says no effect
+    let mut a = Limit::new(&log);
+    a.fail_in_txn = true;
     let before = ok(&plain(&mut d, &e, "memory_export", json!({})))["count"].as_i64().unwrap();
-    let r = with(&mut d, &e, &mut a, "memory_remember", json!({"text":"charged note"}), &mut m);
-    assert!(failed(&r).contains("charge refused"));
+    let r = with(&mut d, &e, &mut a, "memory_remember", json!({"text":"audited note"}), &mut m);
+    assert!(failed(&r).contains("refused"));
     assert_eq!(ok(&plain(&mut d, &e, "memory_export", json!({})))["count"].as_i64().unwrap(), before, "the note was rolled back");
-    let rows = d.query("SELECT count(*) FROM charge", &[]).unwrap();
-    assert_eq!(rows[0][0].int(), Some(0), "the charge was rolled back with it");
-    assert_eq!(log.borrow().settled.last().unwrap().1, Outcome::NoEffect);
-    drop(a);
-    // and when it passes, the note and the charge are committed together, once per request id
-    let mut stub = Stub::new(&log);
-    let mut a = Access::connect(Scopes::ALL, "p", &mut stub).unwrap();
-    let r = with(&mut d, &e, &mut a, "memory_remember", json!({"text":"charged note"}), &mut m);
+    let rows = d.query("SELECT count(*) FROM audit", &[]).unwrap();
+    assert_eq!(rows[0][0].int(), Some(0), "the row was rolled back with it");
+    assert_eq!(log.borrow().done.last().unwrap().1, Outcome::NoEffect);
+    // and when it passes, the note and the row are committed together, once per request id
+    let mut a = Limit::new(&log);
+    let r = with(&mut d, &e, &mut a, "memory_remember", json!({"text":"audited note"}), &mut m);
     ok(&r);
-    let rows = d.query("SELECT count(*) FROM charge", &[]).unwrap();
+    let rows = d.query("SELECT count(*) FROM audit", &[]).unwrap();
     assert_eq!(rows[0][0].int(), Some(1));
-    assert_eq!(log.borrow().settled.last().unwrap().1, Outcome::Effect);
-    let (rid, _) = log.borrow().settled.last().unwrap().clone();
-    assert_eq!(log.borrow().commits.last().unwrap(), &rid);
+    assert_eq!(log.borrow().done.last().unwrap().1, Outcome::Effect);
+    let (rid, _) = log.borrow().done.last().unwrap().clone();
+    assert_eq!(log.borrow().in_txn.last().unwrap(), &rid);
 }
 
 #[test]
-fn a_refused_connection_and_a_plain_one() {
+fn a_hook_can_refuse_every_call_of_a_principal() {
     struct Refuse;
-    impl Authorizer for Refuse {
-        fn scope(&mut self, _: &str) -> Result<Scope, String> { Err("unknown principal".into()) }
-        fn check(&mut self, _: &str, _: &str, _: &Target) -> Decision { Decision::Allow }
-        fn settle(&mut self, _: &str, _: Outcome) {}
-        fn allow_result(&mut self, _: &str, _: &str, _: &Target) -> bool { true }
+    impl Hook for Refuse {
+        fn before(&mut self, cx: &mut Ctx, _: &mut Op) -> Verdict { if cx.principal == "stranger" { Verdict::Deny("unknown principal".into()) } else { Verdict::Allow } }
     }
-    assert_eq!(Access::connect(Scopes::ALL, "p", &mut Refuse).err().as_deref(), Some("unknown principal"));
+    let (mut d, e) = (db(), env());
+    let mut h = Refuse;
+    let mut c = Chain::new("stranger");
+    c.push(&mut h);
+    let r: Value = serde_json::from_str(&handle_hooked(&mut d, &e, &mut Access::open(Scopes::ALL), &mut c, &body("memory_search", json!({"query":"x"})), &mut Models::none()).0.unwrap()).unwrap();
+    assert!(failed(&r).contains("unknown principal"));
 }
 
 #[test]
-fn without_an_authorizer_it_is_the_same_as_before() {
+fn without_hooks_it_is_the_same_as_before() {
     // The same calls through `handle` and through `handle_with` + `Access::open` give the same replies and the same store.
     let run = |open: bool| -> Vec<String> {
         let (mut d, e) = (db(), env());
@@ -352,40 +359,4 @@ fn without_an_authorizer_it_is_the_same_as_before() {
         out
     };
     assert_eq!(run(true), run(false));
-}
-
-#[test]
-fn plan_then_decided_runs_with_fetched_answers() {
-    let (mut d, e) = (db(), env());
-    let mut m = Models::none();
-    let b = body("memory_remember", json!({"subject":"ana","notes":[{"text":"one"},{"text":"two","kind":"secret"}]}));
-    let asked = smriti_mcp::authz::plan(&mut d, &e, None, Scopes::ALL, &b, &mut m);
-    assert_eq!(asked, vec![
-        Asked { action: "memory_remember".into(), kind: "note".into(), subject: "ana".into(), id: "".into() },
-        Asked { action: "memory_remember".into(), kind: "secret".into(), subject: "ana".into(), id: "".into() },
-    ]);
-    assert_eq!(ok(&plain(&mut d, &e, "memory_export", json!({})))["count"], 0, "planning writes nothing");
-    let answers = |second: Decision| -> Vec<Planned> {
-        asked.iter().enumerate().map(|(i, a)| Planned { request_id: "ext-1".into(), action: a.action.clone(), kind: a.kind.clone(), subject: a.subject.clone(), id: a.id.clone(), decision: if i == 1 { second.clone() } else { Decision::Allow } }).collect()
-    };
-    // one target denied: nothing written, nothing to settle for the denied one, the allowed one is released
-    let mut dec = Decided::new(answers(Decision::Deny("no".into())), None);
-    let r = with(&mut d, &e, &mut Access { scopes: Scopes::ALL, scope: None, authorizer: Some(&mut dec) }, "memory_remember", json!({"subject":"ana","notes":[{"text":"one"},{"text":"two","kind":"secret"}]}), &mut m);
-    assert!(failed(&r).contains("Not allowed"));
-    assert_eq!(dec.settled, vec![("ext-1".to_string(), Outcome::NoEffect)]);
-    assert_eq!(ok(&plain(&mut d, &e, "memory_export", json!({})))["count"], 0);
-    // all allowed: written, settled as an effect
-    let mut dec = Decided::new(answers(Decision::Allow), None);
-    let r = with(&mut d, &e, &mut Access { scopes: Scopes::ALL, scope: None, authorizer: Some(&mut dec) }, "memory_remember", json!({"subject":"ana","notes":[{"text":"one"},{"text":"two","kind":"secret"}]}), &mut m);
-    assert_eq!(ok(&r)["stored"], 2);
-    assert_eq!(dec.settled, vec![("ext-1".to_string(), Outcome::Effect)]);
-    // a call nobody fetched an answer for is refused (fail closed)
-    let mut dec = Decided::new(Vec::new(), None);
-    let r = with(&mut d, &e, &mut Access { scopes: Scopes::ALL, scope: None, authorizer: Some(&mut dec) }, "memory_search", json!({"query":"one"}), &mut m);
-    assert!(failed(&r).contains("no decision was fetched"));
-    // the per-result answers come as a set of keys; none given means none pass
-    let mut dec = Decided::new(Vec::new(), Some(BTreeSet::new()));
-    assert!(!dec.allow_result("r", "memory_answer", &Target { kind: "note", subject: "ana", id: "k" }));
-    let mut dec = Decided::new(Vec::new(), Some(["k".to_string()].into()));
-    assert!(dec.allow_result("r", "memory_answer", &Target { kind: "note", subject: "ana", id: "k" }));
 }

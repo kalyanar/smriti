@@ -1,7 +1,7 @@
 //! Three small hooks that ship with Smriti, each a worked example of one stage: [`RedactWrites`] changes the input in `before`,
 //! [`NotifyOnRemember`] reacts in `done`, and [`AuditRows`] writes inside the write's transaction in `in_txn`.
 use super::{Ctx, FailPolicy, Hook, Op, OpSet, Verdict};
-use crate::authz::Outcome;
+use crate::hooks::Outcome;
 use smriti_memory::{Db, Sql};
 use serde_json::{Value, json};
 

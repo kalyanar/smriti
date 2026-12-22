@@ -2,18 +2,15 @@
 //!
 //! ```json
 //! ["redact", "audit", "notify:http://127.0.0.1:9000/events",
-//!  {"id": "log", "url": "http://127.0.0.1:8797", "ops": ["writes"], "failure": "open", "timeout_ms": 3000},
-//!  {"id": "authz", "kind": "authorizer", "url": "http://127.0.0.1:8798"}]
+//!  {"id": "log", "url": "http://127.0.0.1:8797", "ops": ["writes"], "failure": "open", "timeout_ms": 3000}]
 //! ```
 //!
-//! A string is a built-in (`redact`, `audit`, `notify:<url>`). An object is a remote hook (`/before`, `/after`, `/done`, `/error`) or,
-//! with `"kind": "authorizer"`, a remote authorizer (`/scope`, `/check`, `/filter`, `/settle`). The bearer token of an object is
+//! A string is a built-in (`redact`, `audit`, `notify:<url>`). An object is a remote hook (`/before`, `/after`, `/done`, `/error`). The bearer token of an object is
 //! `$SMRITI_HOOK_TOKEN_<ID>` (the id upper-cased, other characters as `_`). The list is read once at start; a list that does not parse
 //! stops the server (it never runs without the hooks the owner asked for).
 use serde_json::{Value, json};
-use smriti_mcp::authz::{Authorizer, Decision, Outcome, Target};
 use smriti_mcp::hooks::examples::{AuditRows, NotifyOnRemember, RedactWrites};
-use smriti_mcp::hooks::{self, Ctx, FailPolicy, Hook, Op, OpSet, Output, Scope, Verdict};
+use smriti_mcp::hooks::{Ctx, FailPolicy, Hook, Op, OpSet, Outcome, Output, Scope, Verdict};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,7 +20,6 @@ pub enum Spec {
     Audit,
     Notify(String),
     Hook(Arc<Remote>),
-    Authorizer(Arc<Remote>),
 }
 
 /// A remote entry: where it is, what it listens to, and what a failure means.
@@ -82,8 +78,11 @@ fn entry(i: usize, c: &Value) -> Result<Spec, String> {
     }
     let id = c["id"].as_str().map_or_else(|| format!("h{i}"), str::to_string);
     let kind = c["kind"].as_str().unwrap_or("hook");
-    if kind != "hook" && kind != "authorizer" {
-        return Err(format!("hooks[{i}]: kind must be \"hook\" or \"authorizer\""));
+    if kind == "authorizer" {
+        return Err(format!("hooks[{i}]: kind \"authorizer\" was removed in 0.6.0; list it as a plain hook (before / after / done / error). See \"Migrating from an authorizer\" in CHANGELOG.md (0.6.0)"));
+    }
+    if kind != "hook" {
+        return Err(format!("hooks[{i}]: kind must be \"hook\""));
     }
     let failure = match c["failure"].as_str().unwrap_or("closed") {
         "closed" => FailPolicy::Closed,
@@ -103,7 +102,7 @@ fn entry(i: usize, c: &Value) -> Result<Spec, String> {
     let token = std::env::var(format!("SMRITI_HOOK_TOKEN_{}", id.to_uppercase().chars().map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' }).collect::<String>())).ok();
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_millis(ms))).http_status_as_error(true).build().into();
     let r = Arc::new(Remote { id, base, ops, failure, token, agent });
-    Ok(if kind == "authorizer" { Spec::Authorizer(r) } else { Spec::Hook(r) })
+    Ok(Spec::Hook(r))
 }
 
 /// A fresh set of hooks for one request, in list order. The caller puts them in a `Chain`.
@@ -119,7 +118,6 @@ pub fn instantiate(specs: &[Spec]) -> Vec<Box<dyn Hook>> {
                     Box::new(NotifyOnRemember::new(url, move |u, ev| agent.post(u).header("content-type", "application/json").send(ev.to_string().as_bytes()).map(|_| ()).map_err(|e| e.to_string())))
                 }
                 Spec::Hook(r) => Box::new(HttpHook(r.clone())),
-                Spec::Authorizer(r) => Box::new(hooks::authorizer(HttpAuthorizer { r: r.clone(), principal: String::new() })),
             }
         })
         .collect()
@@ -209,47 +207,19 @@ impl Hook for HttpHook {
     }
 }
 
-/// A remote authorizer over HTTP: the same four endpoints as the Cloudflare host (docs/AUTHORIZER.md). A failure to answer is a deny.
-struct HttpAuthorizer {
-    r: Arc<Remote>,
-    principal: String,
-}
-impl Authorizer for HttpAuthorizer {
-    fn scope(&mut self, principal: &str) -> Result<Scope, String> {
-        self.principal = principal.to_string();
-        let s = self.r.post("/scope", &json!({"principal": principal}))?;
-        Ok(Scope { subjects: list(&s["subjects"]), kinds: list(&s["kinds"]) })
-    }
-    fn check(&mut self, request_id: &str, action: &str, t: &Target) -> Decision {
-        let body = json!({"request_id": request_id, "principal": self.principal, "action": action, "target": {"kind": t.kind, "subject": t.subject, "id": t.id}});
-        match self.r.post("/check", &body) {
-            Ok(d) if d["decision"] == "allow" => Decision::Allow,
-            Ok(d) => Decision::Deny(d["reason"].as_str().map_or("denied".into(), |s| s.chars().take(200).collect())),
-            Err(_) => Decision::Deny("the authorizer could not be reached".into()),
-        }
-    }
-    fn settle(&mut self, request_id: &str, outcome: Outcome) {
-        let body = json!({"request_id": request_id, "effect": if outcome == Outcome::Effect { "effect" } else { "no_effect" }});
-        for _ in 0..2 {
-            if self.r.post("/settle", &body).is_ok() {
-                break;
-            }
-        }
-    }
-    fn allow_result(&mut self, request_id: &str, action: &str, t: &Target) -> bool {
-        let body = json!({"request_id": request_id, "principal": self.principal, "action": action, "targets": [{"kind": t.kind, "subject": t.subject, "id": t.id}]});
-        self.r.post("/filter", &body).is_ok_and(|r| r["allow"].as_array().is_some_and(|a| a.iter().any(|k| k == t.id)))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn the_list_parses_built_ins_and_remote_entries() {
-        let l = parse(r#"["redact","audit","notify:http://127.0.0.1:1/x",{"id":"log","url":"http://127.0.0.1:2/","ops":["writes"],"failure":"open"},{"kind":"authorizer","url":"http://127.0.0.1:3"}]"#).unwrap();
-        assert_eq!(l.len(), 5);
-        assert_eq!(instantiate(&l).len(), 5);
+        let l = parse(r#"["redact","audit","notify:http://127.0.0.1:1/x",{"id":"log","url":"http://127.0.0.1:2/","ops":["writes"],"failure":"open"}]"#).unwrap();
+        assert_eq!(l.len(), 4);
+        assert_eq!(instantiate(&l).len(), 4);
+    }
+    #[test]
+    fn a_former_authorizer_entry_stops_startup_with_a_pointer_to_the_migration_note() {
+        let e = parse(r#"[{"id":"x","kind":"authorizer","url":"http://127.0.0.1:3"}]"#).err().expect("must fail");
+        assert!(e.contains("authorizer") && e.contains("removed in 0.6.0") && e.contains("CHANGELOG.md"), "{e}");
     }
     #[test]
     fn a_bad_list_is_an_error() {

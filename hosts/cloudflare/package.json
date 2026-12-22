@@ -1,7 +1,7 @@
 {
   "name": "smriti-cloudflare",
   "private": true,
-  "version": "0.5.2",
+  "version": "0.6.0",
   "description": "Smriti on your own Cloudflare account: one Worker, one Durable Object per person",
   "scripts": {
     "deploy": "wrangler deploy",

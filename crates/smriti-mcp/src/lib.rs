@@ -5,9 +5,9 @@
 use smriti_memory::store::{self, Config, Note, State};
 use smriti_memory::{Db, Embedder, Kind, MemoryError, Sql};
 pub mod answer;
-pub mod authz;
+pub mod access;
 pub mod hooks;
-use authz::{Access, Gate, Target};
+use access::{Access, Gate, Target};
 use hooks::{Chain, Op, OwnedTarget, Run};
 use smriti_memory::store::{OWN_SUBJECT, Scope};
 const MAX_IMPORT: usize = 200_000;
@@ -313,7 +313,7 @@ const ADMIN: u8 = 2;
 fn s(desc: &str, max: usize) -> Value {
     json!({"type":"string","description":desc,"maxLength":max})
 }
-/// The optional `scope` argument of the read tools: it can only narrow what the call sees (docs/AUTHORIZER.md).
+/// The optional `scope` argument of the read tools: it can only narrow what the call sees (docs/HOOKS.md).
 fn scope_prop() -> Value {
     json!({"type":"object","description":"Optional: limit this call to some subjects and/or kinds of note (it can only narrow what the connection may see)",
         "properties":{"subjects":{"type":"array","items":{"type":"string","maxLength":64},"maxItems":500},"kinds":{"type":"array","items":{"type":"string","maxLength":64},"maxItems":500}},"additionalProperties":false})
@@ -411,14 +411,13 @@ pub fn handle(db: &mut dyn Db, env: &dyn Env, scopes: Scopes, body: &str, models
     handle_with(db, env, &mut Access::open(scopes), body, models)
 }
 
-/// [`handle`] for a caller with an [`Access`]: the sign-in's scopes, what the connection may see, and an optional authorizer
-/// (see [`authz`]). With `Access::open(scopes)` it is exactly `handle`. The authorizer runs as a hook ([`hooks::authorizer`]).
+/// [`handle`] for a caller with an [`Access`]: the sign-in's scopes and what the connection may see (see [`access`]).
+/// With `Access::open(scopes)` it is exactly `handle`.
 pub fn handle_with(db: &mut dyn Db, env: &dyn Env, access: &mut Access, body: &str, models: &mut Models) -> (Option<String>, After) {
     handle_hooked(db, env, access, &mut Chain::new(""), body, models)
 }
 
-/// [`handle_with`] with an ordered list of hooks (see [`hooks`]). An authorizer in `access`, if any, runs first as a hook, then
-/// the hooks of `chain` in their order. With no authorizer and an empty chain it is exactly [`handle_with`] on an open access.
+/// [`handle_with`] with an ordered list of hooks (see [`hooks`]). With an empty chain it is exactly [`handle_with`].
 pub fn handle_hooked(db: &mut dyn Db, env: &dyn Env, access: &mut Access, chain: &mut Chain, body: &str, models: &mut Models) -> (Option<String>, After) {
     handle_hooked_addon(db, env, access, chain, None, body, models)
 }
@@ -446,11 +445,7 @@ pub trait AddOn {
 /// [`handle_hooked`] with an add-on's tools: they appear in `tools/list` (for a sign-in with the scope they need) and their calls
 /// run through the same hooks.
 pub fn handle_hooked_addon(db: &mut dyn Db, env: &dyn Env, access: &mut Access, chain: &mut Chain, addon: Option<&mut dyn AddOn>, body: &str, models: &mut Models) -> (Option<String>, After) {
-    let mut ad = access.authorizer.as_deref_mut().map(hooks::connected);
     let mut all = Chain::new(&chain.principal).with_client(&chain.client);
-    if let Some(a) = ad.as_mut() {
-        all.push(a);
-    }
     for h in chain.hooks.iter_mut() {
         all.push(&mut **h);
     }
@@ -695,7 +690,7 @@ fn narrow_reply(name: &str, v: &mut Value, chain: &mut Chain, st: &mut Run) -> R
 fn resolve(db: &mut dyn Db, name: &str, args: &Value, scope: Option<&Scope>) -> Option<Vec<OwnedTarget>> {
     let own = |kind: &str, subject: &str, id: &str| OwnedTarget { kind: kind.into(), subject: subject.into(), id: id.into() };
     let narrowed = |args: &Value| -> Option<Option<Scope>> {
-        let asked = authz::parse_scope(&args["scope"]).ok()?;
+        let asked = access::parse_scope(&args["scope"]).ok()?;
         Some(match (scope, asked) {
             (Some(c), Some(a)) => Some(c.narrow(&a)),
             (Some(c), None) => Some(c.clone()),

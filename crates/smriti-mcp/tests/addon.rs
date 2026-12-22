@@ -1,6 +1,7 @@
 //! An add-on crate's own operations under the hook chain (`Chain::run_op`, `handle_hooked_addon`), with synthetic data only.
 use serde_json::{Value, json};
-use smriti_mcp::authz::{Access, Outcome};
+use smriti_mcp::access::Access;
+use smriti_mcp::hooks::Outcome;
 use smriti_mcp::hooks::{Chain, Ctx, FailPolicy, Hook, Op, OpDesc, OpKind, OpSet, Output, Verdict};
 use smriti_mcp::{AddOn, AddOnTool, Env, Models, Scopes, handle_hooked_addon};
 use smriti_memory::native::Native;

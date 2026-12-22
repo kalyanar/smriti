@@ -2,9 +2,9 @@
 use smriti_memory::native::Native;
 use smriti_memory::{Db as _, MemoryError};
 use serde_json::{Value, json};
-use smriti_mcp::authz::{Access, Authorizer, Decision, Outcome, Scope, Target};
+use smriti_mcp::access::{Access, Scope};
 use smriti_mcp::hooks::examples::{AuditRows, NotifyOnRemember, RedactWrites, redact};
-use smriti_mcp::hooks::{self, Chain, Ctx, FailPolicy, Hook, Op, OpSet, OutNote, Output, Verdict};
+use smriti_mcp::hooks::{self, Chain, Ctx, FailPolicy, Hook, Op, OpSet, Outcome, OutNote, Output, Verdict};
 use smriti_mcp::{Env, Models, Scopes, handle, handle_hooked};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -133,16 +133,16 @@ fn in_txn_error_rolls_back_the_whole_write_across_hooks() {
     let (mut d, e, l) = (db(), env(), log());
     let (mut a, mut b) = (Probe::new("a", &l), Probe::new("b", &l));
     a.txn_row = true;
-    b.txn_err = Some("ledger refused");
+    b.txn_err = Some("write refused");
     let mut hs: [&mut dyn Hook; 2] = [&mut a, &mut b];
     let r = hooked(&mut d, &e, &mut chain(&mut hs), "memory_remember", json!({"text":"x"}));
-    assert!(failed(&r).contains("ledger refused"));
+    assert!(failed(&r).contains("write refused"));
     assert_eq!(count(&mut d), 0, "the note is gone");
     let rows = d.query("SELECT count(*) FROM probe", &[]).map(|r| r[0][0].int()).unwrap_or(Some(0));
     assert_eq!(rows, Some(0), "so is the first hook's row");
     let seen = l.borrow().clone();
-    assert!(seen.contains(&"a:error Not allowed: ledger refused".to_string()), "{seen:?}");
-    assert_eq!(&seen[seen.len() - 4..], ["a:error Not allowed: ledger refused", "a:done NoEffect", "b:error Not allowed: ledger refused", "b:done NoEffect"]);
+    assert!(seen.contains(&"a:error Not allowed: write refused".to_string()), "{seen:?}");
+    assert_eq!(&seen[seen.len() - 4..], ["a:error Not allowed: write refused", "a:done NoEffect", "b:error Not allowed: write refused", "b:done NoEffect"]);
 }
 
 #[test]
@@ -189,7 +189,7 @@ fn a_hook_cannot_retarget_a_call_or_widen_its_scope() {
     let mut w = Widen;
     let mut hs: [&mut dyn Hook; 1] = [&mut w];
     let mut c = chain(&mut hs);
-    let mut a = Access { scopes: Scopes::ALL, scope: Some(Scope { subjects: Some(vec!["ana".into()]), kinds: None }), authorizer: None };
+    let mut a = Access { scopes: Scopes::ALL, scope: Some(Scope { subjects: Some(vec!["ana".into()]), kinds: None }) };
     let r: Value = serde_json::from_str(&handle_hooked(&mut d, &e, &mut a, &mut c, &body("memory_search", json!({"query":"note"})), &mut Models::none()).0.unwrap()).unwrap();
     assert_eq!(ok(&r)["count"], 1);
 }
@@ -277,34 +277,35 @@ fn a_hook_listening_to_a_call_that_cannot_run_is_not_asked() {
 }
 
 #[test]
-fn an_authorizer_runs_as_a_hook_with_its_scope_checks_commit_and_settle() {
+fn a_plain_hook_can_do_access_control() {
+    // before narrows the scope and denies a kind, in_txn runs inside the write, after drops a note, done reports what happened.
     #[derive(Default)]
-    struct Az { seen: Rc<RefCell<Vec<String>>> }
-    impl Authorizer for Az {
-        fn scope(&mut self, p: &str) -> Result<Scope, String> { self.seen.borrow_mut().push(format!("scope {p}")); Ok(Scope { subjects: Some(vec!["ana".into()]), kinds: None }) }
-        fn check(&mut self, _: &str, a: &str, t: &Target) -> Decision {
-            self.seen.borrow_mut().push(format!("check {a} {}", t.subject));
-            if t.kind == "secret" { Decision::Deny("no".into()) } else { Decision::Allow }
+    struct Limits { seen: Rc<RefCell<Vec<String>>> }
+    impl Hook for Limits {
+        fn before(&mut self, cx: &mut Ctx, op: &mut Op) -> Verdict {
+            self.seen.borrow_mut().push(format!("before {} {} {}", cx.principal, op.name, op.targets.first().map_or("", |t| t.subject.as_str())));
+            op.scope = Some(Scope { subjects: Some(vec!["ana".into()]), kinds: None });
+            if op.targets.iter().any(|t| t.kind == "secret") { Verdict::Deny("no".into()) } else { Verdict::Allow }
         }
-        fn commit(&mut self, _: &str, a: &str, _: &Target, _: &mut dyn smriti_memory::Db) -> Result<(), String> { self.seen.borrow_mut().push(format!("commit {a}")); Ok(()) }
-        fn settle(&mut self, _: &str, o: Outcome) { self.seen.borrow_mut().push(format!("settle {o:?}")) }
-        fn allow_result(&mut self, _: &str, _: &str, t: &Target) -> bool { t.id != "hidden" }
+        fn in_txn(&mut self, _: &Ctx, op: &Op, _: &mut dyn smriti_memory::Db) -> Result<(), String> { self.seen.borrow_mut().push(format!("in_txn {}", op.name)); Ok(()) }
+        fn after(&mut self, _: &Ctx, out: &mut Output) { out.notes.retain(|n| n.key != "hidden") }
+        fn done(&mut self, _: &Ctx, o: Outcome) { self.seen.borrow_mut().push(format!("done {o:?}")) }
     }
     let (mut d, e) = (db(), env());
     plain(&mut d, &e, "memory_remember", json!({"text":"ana tea","subject":"ana"}));
     plain(&mut d, &e, "memory_remember", json!({"text":"ben tea","subject":"ben"}));
-    let az = Az::default();
-    let seen = az.seen.clone();
-    let mut h = hooks::authorizer(az);
+    let h = Limits::default();
+    let seen = h.seen.clone();
+    let mut h = h;
     let mut hs: [&mut dyn Hook; 1] = [&mut h];
     let mut c = chain(&mut hs);
     let r = hooked(&mut d, &e, &mut c, "memory_search", json!({"query":"tea"}));
-    assert_eq!(ok(&r)["count"], 1, "the authorizer's scope narrowed the read");
+    assert_eq!(ok(&r)["count"], 1, "the hook's scope narrowed the read");
     let r = hooked(&mut d, &e, &mut c, "memory_remember", json!({"text":"mine","subject":"ana"}));
     ok(&r);
     let r = hooked(&mut d, &e, &mut c, "memory_remember", json!({"text":"mine","subject":"ana","kind":"secret"}));
     assert!(failed(&r).contains("Not allowed: no"));
-    assert_eq!(*seen.borrow(), ["scope p1", "check memory_search ", "settle Effect", "check memory_remember ana", "commit memory_remember", "settle Effect", "check memory_remember ana"]);
+    assert_eq!(*seen.borrow(), ["before p1 memory_search ", "done Effect", "before p1 memory_remember ana", "in_txn memory_remember", "done Effect", "before p1 memory_remember ana"]);
 }
 
 #[test]

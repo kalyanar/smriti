@@ -716,7 +716,7 @@ checksum = "d0d5d4b1981b8bbbb7aed204cae5726d683d5d6ac7e74ec54122ea28f315e7c8"
 
 [[package]]
 name = "smriti-addon-example"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "serde_json",
  "smriti-mcp",
@@ -725,7 +725,7 @@ dependencies = [
 
 [[package]]
 name = "smriti-cloud"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "serde_json",
  "smriti-mcp",
@@ -734,7 +734,7 @@ dependencies = [
 
 [[package]]
 name = "smriti-mcp"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "rusqlite",
  "serde_json",
@@ -743,7 +743,7 @@ dependencies = [
 
 [[package]]
 name = "smriti-memory"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "libm",
  "once_cell",
@@ -754,7 +754,7 @@ dependencies = [
 
 [[package]]
 name = "smriti-server"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "getrandom 0.3.4",
  "rusqlite",

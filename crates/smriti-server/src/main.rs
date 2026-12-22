@@ -5,7 +5,7 @@ mod models;
 use models::{HttpChat, HttpEmbed, Role};
 use smriti_memory::native::Native;
 use sha2::{Digest, Sha256};
-use smriti_mcp::authz::Access;
+use smriti_mcp::access::Access;
 use smriti_mcp::hooks::Chain;
 use smriti_mcp::{Env, Models, Scopes, handle, handle_hooked};
 use std::io::{BufRead, Read, Write};

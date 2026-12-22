@@ -309,28 +309,33 @@ impl Hook for Count {
 }
 ```
 
-### Write an authorizer
+### Access control with plain hooks
 
-An authorizer decides who may see or change which notes. In Rust:
+A hook can limit who may see or change which notes: `before` narrows the scope and denies, `after` filters. In Rust:
 
 ```rust
 struct OnlyAna;
-impl Authorizer for OnlyAna {
-    fn scope(&mut self, _principal: &str) -> Result<Scope, String> { Ok(Scope { subjects: Some(vec!["ana".into()]), kinds: None }) }
-    fn check(&mut self, _id: &str, _action: &str, t: &Target) -> Decision {
-        if t.kind == "secret" { Decision::Deny("secrets are not for this client".into()) } else { Decision::Allow }
+impl Hook for OnlyAna {
+    fn before(&mut self, _cx: &mut Ctx, op: &mut Op) -> Verdict {
+        if op.targets.iter().any(|t| t.kind == "secret") {
+            return Verdict::Deny("secrets are not for this client".into());
+        }
+        let ana = Scope { subjects: Some(vec!["ana".into()]), kinds: None };    // what this call may see at all
+        op.scope = Some(match &op.scope { Some(c) => c.narrow(&ana), None => ana });
+        Verdict::Allow
     }
-    fn settle(&mut self, _id: &str, _outcome: Outcome) {}
-    fn allow_result(&mut self, _id: &str, _action: &str, _t: &Target) -> bool { true }
+    fn after(&mut self, _cx: &Ctx, out: &mut Output) {
+        out.notes.retain(|n| n.subject == "ana");                                // per note, also for memory_answer
+    }
 }
-chain.push(&mut authorizer(OnlyAna));
+chain.push(&mut OnlyAna);
 ```
 
-Over HTTP (any language), run `examples/hooks/authorizer.mjs` and list it with `"kind": "authorizer"`:
+Over HTTP (any language), run `examples/hooks/access.mjs` and list it as a plain hook:
 
 ```sh
-node examples/hooks/authorizer.mjs 8799 &
-echo '[{"id":"authz","kind":"authorizer","url":"http://127.0.0.1:8799"}]' > hooks.json
+node examples/hooks/access.mjs 8799 &
+echo '[{"id":"access","url":"http://127.0.0.1:8799"}]' > hooks.json
 smriti serve --db demo.db --hooks hooks.json
 ```
 ```

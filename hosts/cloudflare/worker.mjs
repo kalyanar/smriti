@@ -549,12 +549,7 @@ async function call(request, env, scopes, principal, client = "") {
   if (body.length > 262144) return json({ error: "request too large" }, 413);
   const t0 = performance.now();
   const stub = env.STORE.get(env.STORE.idFromName(OWNER));
-  let result;
-  try { result = await stub.rpc(scopes, body, principal, client); } catch (e) {
-    // The authorizer refused the connection or could not be asked for its scope: closed, never open.
-    if (String(e?.message || e).includes("authorizer")) return json({ error: "not authorized" }, 403);
-    throw e;
-  }
+  const result = await stub.rpc(scopes, body, principal, client);
   const { body: reply, embedMs } = result;
   const total = performance.now() - t0;
   const timing = { "server-timing": `store;dur=${Math.max(0, total - embedMs).toFixed(1)}, model;dur=${embedMs.toFixed(1)}` };

@@ -1,13 +1,48 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 (breaking)
 
-- **Documentation and examples only.** README: a quick start that runs as written (`smriti serve` and `smriti stdio`), Cloudflare deploy steps, the tool list
-  with every argument, and a configuration reference (commands, flags, environment, "Header names", `--principal`). `docs/HOOKS.md` opens with four worked
-  examples (remote hook, remote authorizer, add-on crate, telling agents apart). New `docs/CLIENTS.md` (generic MCP JSON for stdio and HTTP, Claude Code,
-  Claude Desktop, Cursor, hosted agents). New `examples/addon` (a Rust add-on crate, a workspace member with tests), `examples/quickstart.sh` and
-  `examples/hooks/examples.test.mjs` (`node --test`, runs the hook and authorizer services and the client configs against a real `smriti`).
-  `examples/hooks/log-hook.mjs` also logs `client`. `docs/SPEC-DEPLOY.md` and `docs/DESIGN.md` brought up to 0.5.x. No change to the program.
+Smriti is a memory store with one extension mechanism: an ordered list of hooks (`before`, `in_txn`, `after`, `done`, `error`). The separate authorizer
+concept is removed; access control is something you build on plain hooks.
+
+- **Removed:** the `Authorizer` trait and `Decision`, the `hooks::authorizer(a)` adapter, `Access::connect` and the `authorizer` field of `Access`,
+  `Decided`, `Planned` (authorizer form), `Asked` and `plan` of the old module, the `"kind": "authorizer"` hook entry (local server and Cloudflare),
+  the remote endpoints `/scope`, `/check`, `/filter` and `/settle`, the Cloudflare `SMRITI_AUTHORIZER`, `SMRITI_AUTHORIZER_URL` and
+  `SMRITI_AUTHORIZER_TOKEN`, `hosts/cloudflare/authz.mjs`, `docs/AUTHORIZER.md` and `examples/hooks/authorizer.mjs`.
+- **Renamed:** the Rust module `smriti_mcp::authz` is now `smriti_mcp::access` (it keeps `Access`, `Scope`, `Target`, `parse_scope`). `Outcome`
+  (`Effect` | `NoEffect`) is now `smriti_mcp::hooks::Outcome`.
+- **Unchanged and still available to any hook:** `before` can deny or rewrite `op.args` and narrow `op.scope` (a `scope` argument can only be narrowed);
+  `in_txn` runs inside the write's transaction and an `Err` rolls it back; `after` can remove or redact notes in a read result and in the notes
+  `memory_answer` would use; `done(Effect | NoEffect)` and `error` report what happened; every stage gets `request_id`, `principal`, `client`, the op
+  name and its targets.
+- **Startup check.** A hook list that still has `"kind": "authorizer"` (or a Worker that still sets `SMRITI_AUTHORIZER` or `SMRITI_AUTHORIZER_URL`) is not
+  ignored: `smriti serve` and `smriti stdio` refuse to start, and the Worker fails the request, with a message that points here.
+- **Docs and examples:** `docs/HOOKS.md` has an "Access control with plain hooks" example and a "Targets and scope" section (the scope rules that were in
+  `AUTHORIZER.md`); `examples/hooks/access.mjs` replaces the authorizer example; the README and `docs/EXAMPLES.md` show the same hook in Rust.
+  `docs/hook-contract.json` covers the four hook endpoints only.
+- **Also in this release (documentation and examples):** README quick start that runs as written, Cloudflare deploy steps, the tool list with every argument and
+  a configuration reference; `docs/HOOKS.md` opens with worked examples (remote hook, access control, add-on crate, telling agents apart); `docs/CLIENTS.md`
+  (generic MCP JSON, Claude Code, Claude Desktop, Cursor, hosted agents); `examples/addon` (a Rust add-on crate with tests), `examples/quickstart.sh` and
+  `examples/hooks/examples.test.mjs` (`node --test`, runs the hook services and the client configs against a real `smriti`).
+- The crates and the Worker package are version 0.6.0.
+
+### Migrating from an authorizer
+
+A former authorizer becomes one plain hook. The stages map like this:
+
+| Authorizer (0.5.x) | Hook (0.6.0) |
+|---|---|
+| `scope(principal)`, or `/scope` | `before`: narrow `op.scope` (remote: return `"scope"` from `/before`). A refusal is `Deny` |
+| `check(request_id, action, target)`, or `/check` | `before`: look at `op.name` and `op.targets`, return `Allow` or `Deny(reason)` (remote: `{"verdict":"allow"\|"deny","reason"}`) |
+| `commit(..., db)` | `in_txn(cx, op, db)`: same transaction, `Err` rolls the write back |
+| `allow_result(...)`, or `/filter` | `after(cx, out)`: remove notes from `out.notes` (remote: `/after` returns the notes to keep) |
+| `settle(request_id, outcome)`, or `/settle` | `done(cx, outcome)`: `Effect` or `NoEffect` (remote: `/done` with `"outcome":"effect"\|"no_effect"`) |
+
+Rust: replace `impl Authorizer for X` by `impl Hook for X` with the methods above, `chain.push(&mut x)` instead of `authorizer(x)` or `Access::connect`, and
+`Access::open(scopes)` where you had an authorizer. A hook sees every target of a call in `op.targets` at once (an authorizer was asked once per target);
+a call that touches no single note has an empty list. Remote: list the service as a plain entry, `{"id":"access","url":"..."}` (no `kind`), and serve
+`/before`, `/after` and `/done` instead of `/scope`, `/check`, `/filter` and `/settle`; see `examples/hooks/access.mjs`. `/before` and `/after` get the same
+`request_id`, `principal` and `client` as the old calls. Set `failure` to `"closed"` (the default) to keep the old behaviour that an unreachable service denies.
 
 ## 0.5.2
 

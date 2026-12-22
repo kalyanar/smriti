@@ -42,9 +42,9 @@ are not comparable with the table above. Smriti's aim is the best memory for the
   - Advice from an AI assistant and bedtime stories are not stored as facts about you.
   - It runs within a daily budget and goes quiet when there is nothing new. `SMRITI_BRAIN=off` turns it off.
 - **Erase means erased.** One call destroys the store; a new store starts empty.
-- **Whose note, and what each agent may see.** Every note has a `subject` and a `kind`. A connection, a call (`scope`), a hook or an
-  authorizer can be limited to some subjects and kinds, and can only ever narrow.
-- **Hooks and add-ons.** Allow, deny, rewrite, filter, charge, audit or notify on every call, from a remote service in any language or from Rust in
+- **Whose note, and what each agent may see.** Every note has a `subject` and a `kind`. A connection, a call (`scope`) or a hook
+  can be limited to some subjects and kinds, and can only ever narrow.
+- **Hooks and add-ons.** Allow, deny, rewrite, filter, audit or notify on every call, from a remote service in any language or from Rust in
   process; add your own tools next to the built-in ones. See "Hooks" below and [docs/HOOKS.md](docs/HOOKS.md).
 - **Import and export.** WhatsApp chat exports and plain JSON lines in, JSON lines out; repeating an import adds nothing.
 - **Same code, two hosts.** A laptop program (SQLite file) and a Cloudflare Worker with a Durable Object run the same tool code.
@@ -112,7 +112,7 @@ Run-for-real examples with their output are in [docs/EXAMPLES.md](docs/EXAMPLES.
 (`SMRITI=path/to/smriti node --test examples/hooks/examples.test.mjs`, `cargo test --workspace`):
 
 - [examples/quickstart.sh](examples/quickstart.sh): the quick start above.
-- [examples/hooks/log-hook.mjs](examples/hooks/log-hook.mjs) and [authorizer.mjs](examples/hooks/authorizer.mjs): a remote hook and a remote authorizer, in Node.
+- [examples/hooks/log-hook.mjs](examples/hooks/log-hook.mjs) and [access.mjs](examples/hooks/access.mjs): a logging hook and an access-control hook, in Node.
 - [examples/addon](examples/addon): a Rust add-on crate with two tools running under the hook chain.
 - [examples/remember_and_search.py](examples/remember_and_search.py), [notes.jsonl](examples/notes.jsonl), [whatsapp-sample.txt](examples/whatsapp-sample.txt).
 - Agent configurations (Claude Code, Claude Desktop, Cursor, ChatGPT, generic JSON): [docs/CLIENTS.md](docs/CLIENTS.md).
@@ -140,7 +140,7 @@ Fourteen tools, one copy of the code on both hosts. Scope is what the sign-in mu
 | `memory_erase` | admin | `confirm*` | Destroy the whole store. Needs the phrase `erase everything`. |
 
 `scope` (on the read tools) is `{"subjects": [..], "kinds": [..]}`: it limits this one call and can only narrow what the connection may
-see. Hooks and authorizers can narrow it too, never widen it. Add-on crates can add tools next to these ([docs/HOOKS.md](docs/HOOKS.md)).
+see. Hooks can narrow it too, never widen it. Add-on crates can add tools next to these ([docs/HOOKS.md](docs/HOOKS.md)).
 
 ## Configuration reference
 
@@ -170,7 +170,7 @@ see. Hooks and authorizers can narrow it too, never widen it. Add-on crates can 
 | `SMRITI_BRAIN` | on | `off` turns the brain off. |
 | `SMRITI_EMBED_FLOOR` | off | The least similarity a vector hit needs, for example `0.3`. |
 
-**`--principal`.** Hooks and authorizers are told who is calling. On a laptop the answer is the principal: `local` unless you name it. Run one
+**`--principal`.** Hooks are told who is calling. On a laptop the answer is the principal: `local` unless you name it. Run one
 `smriti serve` or `smriti stdio` per agent, each with its own `--principal`, and a hook can tell them apart reliably. Over HTTP a caller
 may also send a label header, which reaches hooks as `client`:
 
@@ -226,34 +226,36 @@ smriti serve --hooks hooks.json                # laptop; a built-in is a plain s
 In Rust, in-process: `let mut chain = Chain::new("me"); chain.push(&mut RedactWrites);` then `handle_hooked(&mut db, &env,
 &mut Access::open(Scopes::ALL), &mut chain, body, &mut models)`.
 
-The first hook that denies stops the list, and every hook that had already allowed hears `done(no_effect)`, so nobody stays charged
-for a refused call. A hook can only narrow what comes back, never widen it. A remote hook cannot join the write's transaction;
+The first hook that denies stops the list, and every hook that had already allowed hears `done(no_effect)`, so no hook is left
+waiting for a call that was refused. A hook can only narrow what comes back, never widen it. A remote hook cannot join the write's transaction;
 an in-process one can. Read next: [docs/HOOKS.md](docs/HOOKS.md) (the reference), [docs/EXAMPLES.md](docs/EXAMPLES.md) (runnable
 examples), [examples/hooks/sample-run.md](examples/hooks/sample-run.md) (a real run with its log) and [docs/DESIGN.md](docs/DESIGN.md).
 
-## Write an authorizer
+## Access control with plain hooks
 
-An authorizer is the older and narrower form: it decides who may see or change which notes. Implement `Authorizer` and wrap it:
+Smriti has no separate access-control feature: deciding who may see or change which notes is a job for hooks. `before` narrows the scope and
+denies, `after` filters what comes back, `done` reports whether the call had an effect:
 
 ```rust
 struct OnlyAna;
-impl Authorizer for OnlyAna {
-    fn scope(&mut self, _principal: &str) -> Result<Scope, String> {
-        Ok(Scope { subjects: Some(vec!["ana".into()]), kinds: None })        // what this connection may see at all
+impl Hook for OnlyAna {
+    fn before(&mut self, _cx: &mut Ctx, op: &mut Op) -> Verdict {
+        if op.targets.iter().any(|t| t.kind == "secret") {
+            return Verdict::Deny("secrets are not for this client".into());
+        }
+        let ana = Scope { subjects: Some(vec!["ana".into()]), kinds: None };    // what this call may see at all
+        op.scope = Some(match &op.scope { Some(c) => c.narrow(&ana), None => ana });
+        Verdict::Allow
     }
-    fn check(&mut self, _request_id: &str, _action: &str, t: &Target) -> Decision {
-        if t.kind == "secret" { Decision::Deny("secrets are not for this client".into()) } else { Decision::Allow }
+    fn after(&mut self, _cx: &Ctx, out: &mut Output) {
+        out.notes.retain(|n| n.subject == "ana");                                // per note, also for memory_answer
     }
-    fn settle(&mut self, _request_id: &str, _outcome: Outcome) {}           // release a charge if there was one
-    fn allow_result(&mut self, _request_id: &str, _action: &str, _t: &Target) -> bool { true }   // per note, for memory_answer
 }
-let mut access = Access::connect(Scopes::ALL, "client-1", &mut OnlyAna)?;   // or: chain.push(&mut authorizer(OnlyAna))
-handle_with(&mut db, &env, &mut access, body, &mut models);
+chain.push(&mut OnlyAna);
 ```
 
-On Cloudflare, an entry with `"kind": "authorizer"` answers `/scope`, `/check`, `/filter` and `/settle`. Both forms are the same
-thing underneath: `authorizer(a)` is a hook, and the old calls are mapped onto `before`, `in_txn`, `after` and `done`.
-Subjects, scopes and the exact order of calls are in `docs/AUTHORIZER.md`.
+Over HTTP the same hook is `examples/hooks/access.mjs`: `/before` answers `{"verdict":"allow","scope":{"subjects":["ana"]}}` or a deny, and `/after`
+returns the notes to keep. Targets, scopes and the order of calls are in [docs/HOOKS.md](docs/HOOKS.md) ("Targets and scope").
 
 ## What it costs
 
@@ -268,8 +270,8 @@ no model call. On a laptop it costs electricity, plus whatever your model provid
 - `crates/smriti-server`: the laptop host (`smriti serve`, `smriti stdio`).
 - `hosts/cloudflare`: the Worker, the Durable Object and the wasm build.
 - `crates/memory`: the store: notes, full-text and vector search fused by reciprocal rank, people, facts over time, the brain.
-- `examples/`: runnable examples (a quick-start script, remote hook and authorizer services in Node, a Rust add-on crate), each tested.
-- `docs/`: [HOOKS.md](docs/HOOKS.md), [AUTHORIZER.md](docs/AUTHORIZER.md), [CLIENTS.md](docs/CLIENTS.md), [EXAMPLES.md](docs/EXAMPLES.md), [DESIGN.md](docs/DESIGN.md), [BRAIN.md](docs/BRAIN.md), [RESULTS.md](docs/RESULTS.md).
+- `examples/`: runnable examples (a quick-start script, remote hook services in Node, a Rust add-on crate), each tested.
+- `docs/`: [HOOKS.md](docs/HOOKS.md), [CLIENTS.md](docs/CLIENTS.md), [EXAMPLES.md](docs/EXAMPLES.md), [DESIGN.md](docs/DESIGN.md), [BRAIN.md](docs/BRAIN.md), [RESULTS.md](docs/RESULTS.md).
 - `proofs/`: end-to-end checks, including the laptop-versus-cloud parity run and live checks against a deployed Worker.
 
 ```sh

@@ -1,7 +1,8 @@
 //! The example add-on, end to end through MCP messages and the hook chain. Synthetic data only.
 use serde_json::{Value, json};
 use smriti_addon_example::{Journal, install};
-use smriti_mcp::authz::{Access, Outcome};
+use smriti_mcp::access::Access;
+use smriti_mcp::hooks::Outcome;
 use smriti_mcp::hooks::{Chain, Ctx, Hook, Op, OpSet, Output, Verdict};
 use smriti_mcp::{Env, Models, Scopes, handle_hooked_addon};
 use smriti_memory::Db;

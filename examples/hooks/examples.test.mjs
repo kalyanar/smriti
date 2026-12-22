@@ -68,9 +68,9 @@ test("remote hook: masks e-mail on the way in, refuses forget, logs the client l
   assert.ok(lines.some((l) => l.stage === "before" && l.verdict === "deny"));
 });
 
-test("remote authorizer: scope limits subjects, check denies a kind", async () => {
-  const authz = await service("authorizer.mjs");
-  const call = await smriti([{ id: "authz", kind: "authorizer", url: authz.url }]);
+test("remote access-control hook: before narrows the scope and denies a kind, after filters", async () => {
+  const access = await service("access.mjs");
+  const call = await smriti([{ id: "access", url: access.url }]);
   const ok = await call("memory_remember", { text: "Ana likes tea", subject: "ana" });
   assert.equal(ok.isError, false, JSON.stringify(ok));
   const other = await call("memory_remember", { text: "Bob likes coffee", subject: "bob" });
@@ -80,7 +80,7 @@ test("remote authorizer: scope limits subjects, check denies a kind", async () =
   assert.match(secret.content[0].text, /secrets are not for this client/);
   const found = await call("memory_search", { query: "likes" });
   assert.equal(found.structuredContent.hits.length, 1);
-  assert.ok(authz.proc.out.includes("no_effect") || authz.proc.out.includes("effect"), "settle was called");
+  assert.ok(access.proc.out.includes('"outcome":"effect"'), "done was called");
 });
 
 test("per-agent identity: one process per agent with --principal", async () => {

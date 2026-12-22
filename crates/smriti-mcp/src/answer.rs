@@ -3,7 +3,7 @@
 //! that names no note, names one that does not exist, or states a number the named notes do not contain. When nothing
 //! supports an answer the result says "not recorded", never a guess. The notes are data: the prompt says so, and the
 //! reply is parsed as data, never executed.
-use crate::authz::Target;
+use crate::access::Target;
 use crate::{Models, find};
 use smriti_memory::store::{self, Scope};
 use smriti_memory::{Db, MemoryError};
@@ -145,7 +145,7 @@ pub fn prepare_with(db: &mut dyn Db, models: &mut Models, question: &str, now_ms
         let mut kept = Vec::with_capacity(cands.len());
         for c in cands {
             let ok = match store::get(db, &c.0)? {
-                Some(i) => f(&Target { kind: &i.kind, subject: if i.subject.is_empty() { crate::authz::OWN_SUBJECT } else { &i.subject }, id: &i.key }),
+                Some(i) => f(&Target { kind: &i.kind, subject: if i.subject.is_empty() { crate::access::OWN_SUBJECT } else { &i.subject }, id: &i.key }),
                 None => false,
             };
             if ok { kept.push(c) }
