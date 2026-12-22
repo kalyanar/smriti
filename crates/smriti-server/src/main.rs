@@ -1,6 +1,6 @@
 //! `smriti`: Smriti as one local program (docs/SPEC-DEPLOY.md 1). The tools are `smriti-mcp`'s, the same code the
 //! Cloudflare object runs; this file is the SQLite file, the two transports and the sign-in.
-mod hookcfg;
+use smriti_server::hookcfg;
 mod models;
 use models::{HttpChat, HttpEmbed, Role};
 use smriti_memory::native::Native;

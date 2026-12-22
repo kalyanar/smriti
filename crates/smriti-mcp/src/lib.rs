@@ -411,6 +411,32 @@ pub fn handle_with(db: &mut dyn Db, env: &dyn Env, access: &mut Access, body: &s
 /// [`handle_with`] with an ordered list of hooks (see [`hooks`]). An authorizer in `access`, if any, runs first as a hook, then
 /// the hooks of `chain` in their order. With no authorizer and an empty chain it is exactly [`handle_with`] on an open access.
 pub fn handle_hooked(db: &mut dyn Db, env: &dyn Env, access: &mut Access, chain: &mut Chain, body: &str, models: &mut Models) -> (Option<String>, After) {
+    handle_hooked_addon(db, env, access, chain, None, body, models)
+}
+
+/// One extra MCP tool an add-on crate offers next to the built-in ones.
+#[derive(Clone, Debug)]
+pub struct AddOnTool {
+    /// The tool name, also the operation name hooks are matched on. Use your own prefix (not `memory_`).
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+    /// A read needs the `smriti:read` scope, a write `smriti:write`; a write runs in one transaction with the hooks' `in_txn`.
+    pub kind: hooks::OpKind,
+}
+
+/// Extra MCP tools from an add-on crate. Every call goes through the hook chain exactly as a built-in tool does
+/// ([`Chain::run_op`](hooks::Chain::run_op)).
+pub trait AddOn {
+    fn tools(&self) -> Vec<AddOnTool>;
+    /// Runs the tool `name`. `args` are the arguments after the hooks' changes and `op.scope` the narrowed scope. A result with a
+    /// `notes` array of `{key, kind, subject, text}` goes through the hooks' `after`. A write runs inside the transaction.
+    fn call(&mut self, name: &str, op: &Op, db: &mut dyn Db) -> Result<Value, MemoryError>;
+}
+
+/// [`handle_hooked`] with an add-on's tools: they appear in `tools/list` (for a sign-in with the scope they need) and their calls
+/// run through the same hooks.
+pub fn handle_hooked_addon(db: &mut dyn Db, env: &dyn Env, access: &mut Access, chain: &mut Chain, addon: Option<&mut dyn AddOn>, body: &str, models: &mut Models) -> (Option<String>, After) {
     let mut ad = access.authorizer.as_deref_mut().map(hooks::connected);
     let mut all = Chain::new(&chain.principal);
     if let Some(a) = ad.as_mut() {
@@ -419,7 +445,7 @@ pub fn handle_hooked(db: &mut dyn Db, env: &dyn Env, access: &mut Access, chain:
     for h in chain.hooks.iter_mut() {
         all.push(&mut **h);
     }
-    let mut drv = Drive { scopes: access.scopes, scope: access.scope.clone(), chain: all };
+    let mut drv = Drive { scopes: access.scopes, scope: access.scope.clone(), chain: all, addon };
     let mut after = After::default();
     let parsed: Result<Value, _> = serde_json::from_str(body);
     let out = match parsed {
@@ -434,13 +460,14 @@ pub fn handle_hooked(db: &mut dyn Db, env: &dyn Env, access: &mut Access, chain:
 }
 
 /// What serves one connection: the sign-in's scopes, what the connection may see, and the hooks.
-struct Drive<'c> {
+struct Drive<'c, 'x> {
     scopes: Scopes,
     scope: Option<Scope>,
     chain: Chain<'c>,
+    addon: Option<&'x mut dyn AddOn>,
 }
 
-fn one(db: &mut dyn Db, env: &dyn Env, access: &mut Drive, seq: usize, m: &Value, models: &mut Models, after: &mut After) -> Option<Value> {
+fn one(db: &mut dyn Db, env: &dyn Env, access: &mut Drive<'_, '_>, seq: usize, m: &Value, models: &mut Models, after: &mut After) -> Option<Value> {
     let scopes = access.scopes;
     let method = m["method"].as_str();
     let id = m.get("id").filter(|v| !v.is_null());
@@ -457,10 +484,32 @@ fn one(db: &mut dyn Db, env: &dyn Env, access: &mut Drive, seq: usize, m: &Value
                 "serverInfo":{"name":SERVER_NAME,"version":SERVER_VERSION},"instructions":INSTRUCTIONS}})
         }
         "ping" => json!({"jsonrpc":"2.0","id":id,"result":{}}),
-        "tools/list" => json!({"jsonrpc":"2.0","id":id,"result":tools_list(scopes)}),
+        "tools/list" => {
+            let mut list = tools_list(scopes);
+            if let Some(a) = access.addon.as_deref() {
+                for t in a.tools().into_iter().filter(|t| if t.kind == hooks::OpKind::Write { scopes.write } else { scopes.read }) {
+                    let ro = t.kind == hooks::OpKind::Read;
+                    list["tools"].as_array_mut().unwrap().push(json!({"name":t.name,"description":t.description,"inputSchema":t.input_schema,
+                        "annotations":{"readOnlyHint":ro,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}}));
+                }
+            }
+            json!({"jsonrpc":"2.0","id":id,"result":list})
+        }
         "tools/call" => {
             let name = m["params"]["name"].as_str().unwrap_or("");
             let Some(tool) = TOOLS.iter().find(|t| t.name == name) else {
+                if let Some(a) = access.addon.as_deref_mut()
+                    && let Some(t) = a.tools().into_iter().find(|t| t.name == name)
+                {
+                    let (need, label) = if t.kind == hooks::OpKind::Write { (scopes.write, "write") } else { (scopes.read, "read") };
+                    if !need {
+                        return Some(json!({"jsonrpc":"2.0","id":id,"result":tool_result(Err(format!("{name} needs the smriti:{label} scope, which this sign-in does not have")))}));
+                    }
+                    let mut desc = hooks::OpDesc::new(name, t.kind, m["params"]["arguments"].clone());
+                    desc.scope = access.scope.clone();
+                    let r = access.chain.run_op(db, env, desc, |tx, op| a.call(name, op, tx)).map_err(|e| e.to_string());
+                    return Some(json!({"jsonrpc":"2.0","id":id,"result":tool_result(r)}));
+                }
                 return Some(rpc_error(id, -32602, &format!("Unknown tool {name}")));
             };
             if !allowed(tool, scopes) {
@@ -489,7 +538,7 @@ fn forbidden(name: &str) -> MemoryError {
 /// A tool call with a scope or hooks in play (see [`hooks`]): `before` hooks first, then the call (a write runs inside one storage
 /// transaction together with the hooks' `in_txn`, so a refusal there undoes it), then `after` on what it returns, then `done`.
 #[allow(clippy::too_many_arguments)]
-fn gated(db: &mut dyn Db, env: &dyn Env, access: &mut Drive, seq: usize, tool: &Tool, args: &Value, models: &mut Models, after: &mut After) -> Result<Value, MemoryError> {
+fn gated(db: &mut dyn Db, env: &dyn Env, access: &mut Drive<'_, '_>, seq: usize, tool: &Tool, args: &Value, models: &mut Models, after: &mut After) -> Result<Value, MemoryError> {
     let name = tool.name;
     let scope0 = access.scope.clone();
     if scope0.is_some() && scope_forbidden(name) {
@@ -499,7 +548,7 @@ fn gated(db: &mut dyn Db, env: &dyn Env, access: &mut Drive, seq: usize, tool: &
     if !covered {
         return run(db, env, name, args, models, after, &mut Gate::new(scope0));
     }
-    let mut st = Run::new(hex(env, 8), &access.chain.principal, seq, access.chain.len());
+    let mut st = Run::new(hex(env, 8), &access.chain.principal, seq, access.chain.len(), hooks::is_write(name));
     let Some(targets) = resolve(db, name, args, scope0.as_ref()) else {
         // The call would fail its own validation before touching anything. If it does not, something is wrong: it never went
         // through the hooks, so its effect is undone (a write) or its result withheld (a read).
@@ -720,7 +769,7 @@ pub fn base_key(key: &str) -> &str {
 fn version_of(key: &str) -> u32 {
     key.rsplit_once(":v").and_then(|(_, n)| n.parse().ok()).unwrap_or(1)
 }
-fn hex(env: &dyn Env, n: usize) -> String {
+pub(crate) fn hex(env: &dyn Env, n: usize) -> String {
     let mut b = vec![0u8; n];
     env.random(&mut b);
     b.iter().map(|x| format!("{x:02x}")).collect()

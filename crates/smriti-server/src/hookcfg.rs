@@ -168,6 +168,12 @@ impl Hook for HttpHook {
     fn after(&mut self, cx: &Ctx, out: &mut Output) {
         let notes: Vec<Value> = out.notes.iter().map(|n| json!({"key": n.key, "kind": n.kind, "subject": n.subject, "text": n.text})).collect();
         match self.0.post("/after", &json!({"request_id": cx.request_id, "principal": cx.principal, "op": out.op, "output": {"notes": notes}})) {
+            // A reply without a `notes` array is no answer (as on Cloudflare): closed removes every note, open leaves them.
+            Ok(r) if !r["notes"].is_array() => {
+                if self.0.failure == FailPolicy::Closed {
+                    out.notes.clear();
+                }
+            }
             Ok(r) => {
                 let keep = r["notes"].as_array().cloned().unwrap_or_default();
                 out.notes.retain(|n| keep.iter().any(|k| k["key"] == n.key.as_str()));

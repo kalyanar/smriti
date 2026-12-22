@@ -92,6 +92,32 @@ allowed one as `NoEffect` at once. `Access::connect` plus `handle_with` use the 
 | `NotifyOnRemember` | `done` | after a `memory_remember` that took effect, calls your `post(url, json)` with `{event, request_id, principal, notes: [{kind, subject}]}`. Never the text. A failed post is ignored. |
 | `AuditRows` | `in_txn` | writes a row in `smr_hook_audit(request_id, op, principal, targets, at_s)` for each write, in the write's own transaction: the row exists if and only if the write does. |
 
+## Add-on operations
+
+A crate that adds its own operations to Smriti runs them through the same chain, so every hook (in-process, `--hooks FILE`,
+`SMRITI_HOOKS`, the Cloudflare list) applies to them:
+
+```rust
+use smriti_mcp::hooks::{Chain, OpDesc, OpKind};
+let out = chain.run_op(&mut db, &env, OpDesc::new("journal_add", OpKind::Write, args), |tx, op| {
+    // `tx` is the write's own transaction; `op.args` / `op.scope` are what the hooks left.
+    Ok(json!({"saved": true}))
+})?;
+```
+
+`run_op` does `before` -> the closure (a write inside one storage transaction together with each hook's `in_txn`, so an `Err` there undoes
+it) -> `after` -> `error` / `done`, with the same rules as a built-in tool: the first deny stops the chain, a fail-closed failure
+refuses, a hook may not change `targets` or the `scope` argument, and a scope only narrows. Hooks pick the operation by `OpDesc::name`
+(an `OpSet` names it; use your own prefix, not `memory_`); the groups `"writes"` and `"reads"` follow the `OpKind` you declare. If the
+result has a `notes` array of `{key, kind, subject, text}`, `after` hooks may remove notes and redact `text` (and `count`, if present, follows).
+With no hook listening, the closure just runs (a write still in one transaction). `OpDesc` also carries `principal` (empty: the chain's), `scope`
+and `targets`.
+
+To serve the operations as MCP tools, implement `smriti_mcp::AddOn` (`tools()` lists `AddOnTool {name, description, input_schema, kind}`;
+`call(name, op, db)` runs one) and pass it to `handle_hooked_addon` (or `hooks::plan_addon` on a host that plans first, as Cloudflare does). A tool
+is listed and callable only with the scope its kind needs (`smriti:read` for a read, `smriti:write` for a write) and every call goes through
+`run_op`. On the Cloudflare host `/after` is applied by the Worker to the built-in read tools; a host serving add-on operations applies its remote `/after` to their `notes` itself. A local host reads the same hook list with `smriti_server::hookcfg::{load, instantiate}` (the `smriti-server` crate also builds as a library).
+
 ## Transaction rules
 
 - A write runs in one storage transaction. `in_txn` hooks run inside it, after the write and before commit, in list order; an `Err` from a
@@ -119,14 +145,84 @@ The Worker keeps the list in the variable `SMRITI_HOOKS` (JSON). Each entry:
 - `SMRITI_AUTHORIZER` / `SMRITI_AUTHORIZER_URL` / `SMRITI_AUTHORIZER_TOKEN` still work and mean a list of one authorizer entry.
 - A list that does not parse, or names a missing binding, makes the Worker fail the request: it never runs without hooks the owner asked for.
 
-A `kind: "hook"` entry gets JSON POSTs (replies are JSON; any non-2xx, timeout or malformed reply is a failure under its policy):
+A `kind: "hook"` entry gets JSON POSTs. The exact wire contract is the next section.
 
-| Path | Body | Reply |
-|---|---|---|
-| `/before` | `{request_id, principal, op: {name, args, targets: [{kind, subject, id}], scope}}` | `{verdict: "allow" \| "deny", reason?, args?, scope?}`. `args` replaces the call's arguments, `scope` narrows it. |
-| `/after` | `{request_id, principal, op: "<tool name>", output: {notes: [{key, kind, subject, text}]}}` | `{notes: [{key, text?}]}` (keep these, with this text) |
-| `/done` | `{request_id, principal, op: "<tool name>", outcome: "effect" \| "no_effect"}` | ignored |
-| `/error` | `{request_id, principal, op: "<tool name>", error}` | ignored |
+## Remote hook contract
+
+The same on the Cloudflare Worker and the local server (`smriti serve`). A runnable fixture of every request and reply is
+[hook-contract.json](hook-contract.json); `crates/smriti-server/tests/hook_contract.rs` checks the local server against it.
+
+**Transport.** For each stage Smriti sends `POST <url or binding><path>` with `content-type: application/json` and, when the entry
+has a token, `authorization: Bearer <token>`. The body is one JSON object. Do not redirect. Every endpoint must answer with status
+**2xx and a JSON body** (`{}` is fine). Anything else is a *failure of that call*: any non-2xx status, a body that is not JSON,
+a connection error, or no answer within `timeout_ms` (default 5000, the whole request: connect, send and read). A verdict is never
+carried in the status code: a deny is a `200` with `"verdict": "deny"`.
+
+**What a failure means** is the entry's `failure` policy: `closed` (default) refuses the call (`/before`), or removes every note from
+the reply (`/after`); `open` lets the call and the notes through unchanged. The refused call reaches the caller as `Not allowed: <reason>`.
+
+**Retries.** `/before` and `/after` are sent once. `/done` is retried once if it fails (two attempts at most). `/error` is sent once and
+a failure is ignored. Make `/done` idempotent on `request_id`.
+
+**Order.** One operation: `/before` (each listening entry in list order, each seeing the earlier entries' changes) then the call, then
+`/after` (only for `memory_search`, `memory_item`, `memory_export` and the notes a `memory_answer` would offer), then `/error` (only if the
+call failed after the entry allowed it), then `/done`. `request_id` and `principal` are the same in every call of one operation. A call
+that cannot run (bad argument, missing note) is never offered to a hook. The entry that denies is not sent `/done`; entries that had already
+allowed get `/done` with `no_effect`. An entry only hears the operations its `ops` list names.
+
+### `POST /before`
+
+Request:
+
+```json
+{"request_id": "string", "principal": "string",
+ "op": {"name": "memory_remember",
+        "args": {"text": "...", "kind": "fact", "subject": "demo"},
+        "targets": [{"kind": "fact", "subject": "demo", "id": ""}],
+        "scope": null}}
+```
+
+`op.name` is the tool name. `args` are the tool's arguments as sent (plus earlier entries' changes). `targets` are the notes the call is
+about (`id` is empty for a new note; the list is empty for a call that touches no single note). `scope` is what the call may see so far:
+`null` (no limit) or `{"subjects": [..] | null, "kinds": [..] | null}`.
+
+Reply (`200`):
+
+```json
+{"verdict": "allow" | "deny", "reason": "string, for deny", "args": {..}, "scope": {"subjects": [..] | null, "kinds": [..] | null}}
+```
+
+- `verdict` is required. Any other value, or none, is a failure (policy applies).
+- `reason` (deny): shown to the caller; cut at 200 characters; `denied` if absent.
+- `args` (allow, optional): a JSON object that replaces the call's arguments. Not an object: ignored. The tool validates the new
+  arguments again. You may not change what the call is about (the target note) or the `scope` argument the caller sent: the call is then refused.
+- `scope` (allow, optional): narrows the call's scope (intersection with what it had); it can never widen it.
+- Unknown fields are ignored.
+
+### `POST /after`
+
+Request:
+
+```json
+{"request_id": "string", "principal": "string", "op": "memory_search",
+ "output": {"notes": [{"key": "string", "kind": "string", "subject": "string", "text": "string"}]}}
+```
+
+`op` is a string here (the tool name). For `memory_answer` the notes are the candidates before any reaches the model, and `text` is empty.
+
+Reply (`200`): `{"notes": [{"key": "string", "text": "string, optional"}]}`: the notes to keep, in any order. A note you leave out is removed. `text`
+replaces the note's text (ignored for `memory_answer`). A key that was not in the request is dropped, so a hook can only remove notes or
+redact text. A reply without a `notes` array is a failure.
+
+### `POST /done`
+
+Request: `{"request_id": "string", "principal": "string", "op": "memory_remember", "outcome": "effect" | "no_effect"}`. `no_effect` means the call
+failed or a later entry refused it, so release anything you charged. Reply: `200` with any JSON (`{}`); the content is ignored.
+
+### `POST /error`
+
+Request: `{"request_id": "string", "principal": "string", "op": "memory_remember", "error": "string"}`, sent before `/done` (with `no_effect`).
+Reply: `200` with any JSON; ignored.
 
 There is no `/txn`. The object's wasm is synchronous and the transaction lives inside it: only a hook running in the same process
 (a Rust host with `handle_hooked`) can join it, and a network call from inside would hold the write open on a service Smriti

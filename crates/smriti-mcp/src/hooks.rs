@@ -18,7 +18,7 @@
 //! With an empty list nothing here runs and every tool behaves exactly as before. [`authorizer`] turns an old-style
 //! [`Authorizer`](crate::authz::Authorizer) into a hook. Ready-made examples are in [`examples`].
 use crate::authz::{Authorizer, Decision, Outcome, Target};
-use smriti_memory::Db;
+use smriti_memory::{Db, MemoryError};
 pub use smriti_memory::store::Scope;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -34,11 +34,15 @@ impl OpSet {
         OpSet(Some(names.iter().map(|n| n.to_string()).collect()))
     }
     pub fn contains(&self, op: &str) -> bool {
+        self.contains_kind(op, is_write(op))
+    }
+    /// [`contains`](OpSet::contains) for an operation whose kind is known (an add-on's operation, which `is_write` does not know).
+    pub fn contains_kind(&self, op: &str, write: bool) -> bool {
         let Some(names) = &self.0 else { return true };
         let short = op.strip_prefix("memory_").unwrap_or(op);
         names.iter().any(|n| {
             let n = n.strip_prefix("memory_").unwrap_or(n);
-            n == short || (n == "writes" && is_write(op)) || (n == "reads" && !is_write(op))
+            n == short || (n == "writes" && write) || (n == "reads" && !write)
         })
     }
 }
@@ -186,18 +190,153 @@ impl<'a> Chain<'a> {
     pub(crate) fn covers(&self, op: &str) -> bool {
         self.hooks.iter().any(|h| h.ops().contains(op))
     }
+    /// Runs an add-on's own operation under this chain, the way a built-in tool runs: `before` (it may deny, rewrite `args`,
+    /// narrow the scope), then `f` (a write inside one storage transaction together with every hook's `in_txn`, so a refusal
+    /// there undoes it), then `after` on the `notes` array of the result, if it has one, then `error` / `done`.
+    /// Hooks pick the operation by `desc.name` ([`OpSet`]); `"writes"` / `"reads"` follow `desc.kind`.
+    /// `f` gets the operation as the hooks left it (`op.args`, `op.scope`). A hook may not change `targets`.
+    /// With no hook listening, `f` just runs (a write still in one transaction).
+    pub fn run_op<F>(&mut self, db: &mut dyn Db, env: &dyn crate::Env, desc: OpDesc, f: F) -> Result<Value, MemoryError>
+    where
+        F: FnOnce(&mut dyn Db, &Op) -> Result<Value, MemoryError>,
+    {
+        let write = desc.kind == OpKind::Write;
+        let principal = if desc.principal.is_empty() { self.principal.clone() } else { desc.principal.clone() };
+        let mut op = Op { name: desc.name, args: desc.args, targets: desc.targets, scope: desc.scope };
+        let mut f = Some(f);
+        let mut exec = |d: &mut dyn Db, op: &Op| match f.take() {
+            Some(f) => f(d, op),
+            None => Err(MemoryError("The operation ran twice".into())),
+        };
+        let covered = self.hooks.iter().any(|h| h.ops().contains_kind(&op.name, write));
+        if !covered {
+            return if write { in_one_txn(db, &mut |d| exec(d, &op)) } else { exec(db, &op) };
+        }
+        let mut st = Run::new(crate::hex(env, 8), &principal, 0, self.hooks.len(), write);
+        let (targets, scope0, args0) = (op.targets.clone(), op.scope.clone(), op.args.clone());
+        if let Err(reason) = self.before(&mut st, &mut op) {
+            return Err(MemoryError(format!("Not allowed: {reason}")));
+        }
+        let bad = if op.targets != targets {
+            Some("a hook changed what the call is about")
+        } else if op.args.get("scope") != args0.get("scope") {
+            Some("a hook changed the scope the call asked for")
+        } else {
+            None
+        };
+        if let Some(b) = bad {
+            self.release(&mut st);
+            return Err(MemoryError(format!("Not allowed: {b}")));
+        }
+        op.scope = match (&scope0, &op.scope) {
+            (Some(a), Some(b)) => Some(a.narrow(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a.clone()),
+            (None, None) => None,
+        };
+        let mut result = if write {
+            let mut out: Option<Result<Value, MemoryError>> = None;
+            let rolled = db.transaction(&mut |tx| {
+                let r = exec(tx, &op).and_then(|v| self.in_txn(&mut st, &op, tx).map(|()| v).map_err(MemoryError));
+                let fail = r.as_ref().err().cloned();
+                out = Some(r);
+                fail.map_or(Ok(()), Err)
+            });
+            match (out, rolled) {
+                (Some(r), _) => r,
+                (None, Err(e)) => Err(e),
+                (None, Ok(())) => Err(MemoryError("The call did not run".into())),
+            }
+        } else {
+            exec(db, &op)
+        };
+        if let Ok(v) = result.as_mut() {
+            narrow_notes(&op.name, v, self, &mut st);
+        }
+        let outcome = result.as_ref().map(|_| ()).map_err(|e| e.to_string());
+        self.finish(&mut st, &outcome);
+        result
+    }
+}
+
+/// Whether an add-on's operation reads or writes: a write runs in one storage transaction with the hooks' `in_txn`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpKind {
+    Read,
+    Write,
+}
+/// An add-on's operation, as the hooks see it (see [`Chain::run_op`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpDesc {
+    /// The name hooks are matched on (an [`OpSet`] names it). Use your own prefix so it cannot collide with a built-in tool.
+    pub name: String,
+    pub kind: OpKind,
+    /// Who is calling; empty means the chain's own principal.
+    pub principal: String,
+    /// What the call may see; a hook may narrow it.
+    pub scope: Option<Scope>,
+    pub args: Value,
+    /// The notes the call is about (empty when none); a hook cannot change them.
+    pub targets: Vec<OwnedTarget>,
+}
+impl OpDesc {
+    pub fn new(name: &str, kind: OpKind, args: Value) -> OpDesc {
+        OpDesc { name: name.into(), kind, principal: String::new(), scope: None, args, targets: Vec::new() }
+    }
+}
+
+fn in_one_txn(db: &mut dyn Db, f: &mut dyn FnMut(&mut dyn Db) -> Result<Value, MemoryError>) -> Result<Value, MemoryError> {
+    let mut out: Option<Result<Value, MemoryError>> = None;
+    let rolled = db.transaction(&mut |tx| {
+        let r = f(tx);
+        let fail = r.as_ref().err().cloned();
+        out = Some(r);
+        fail.map_or(Ok(()), Err)
+    });
+    match (out, rolled) {
+        (Some(r), _) => r,
+        (None, Err(e)) => Err(e),
+        (None, Ok(())) => Err(MemoryError("The call did not run".into())),
+    }
+}
+
+/// An add-on result that has a `notes` array of `{key, kind, subject, text}` goes through the hooks' `after` like a built-in
+/// read: hooks may drop notes or redact their `text`; `count`, if present, is kept in step.
+fn narrow_notes(name: &str, v: &mut Value, chain: &mut Chain, st: &mut Run) {
+    let Some(list) = v.get("notes").and_then(|n| n.as_array()).cloned() else { return };
+    if st.allowed.is_empty() {
+        return;
+    }
+    let text = |e: &Value, k: &str| e[k].as_str().unwrap_or("").to_string();
+    let mut out = Output { op: name.into(), notes: list.iter().map(|e| OutNote { key: text(e, "key"), kind: text(e, "kind"), subject: text(e, "subject"), text: text(e, "text") }).collect() };
+    chain.after(st, &mut out);
+    let kept: Vec<Value> = list
+        .into_iter()
+        .filter_map(|mut e| {
+            let n = out.notes.iter().find(|n| n.key == text(&e, "key"))?;
+            if e.get("text").is_some() {
+                e["text"] = Value::String(n.text.clone());
+            }
+            Some(e)
+        })
+        .collect();
+    if v.get("count").is_some() {
+        v["count"] = kept.len().into();
+    }
+    v["notes"] = Value::Array(kept);
 }
 
 /// The state of one call as it goes through the chain.
 pub(crate) struct Run {
     pub cx: Ctx,
+    /// Whether the operation writes (decides what the `writes` / `reads` groups of an [`OpSet`] mean for it).
+    pub write: bool,
     pub slots: Vec<Value>,
     /// The hooks that listen to this op and allowed it, in order.
     pub allowed: Vec<usize>,
 }
 impl Run {
-    pub fn new(request_id: String, principal: &str, seq: usize, hooks: usize) -> Run {
-        Run { cx: Ctx { request_id, principal: principal.to_string(), seq, scratch: Value::Null }, slots: vec![Value::Null; hooks], allowed: Vec::new() }
+    pub fn new(request_id: String, principal: &str, seq: usize, hooks: usize, write: bool) -> Run {
+        Run { write, cx: Ctx { request_id, principal: principal.to_string(), seq, scratch: Value::Null }, slots: vec![Value::Null; hooks], allowed: Vec::new() }
     }
 }
 
@@ -205,7 +344,7 @@ impl Chain<'_> {
     /// Runs `before` in order. `Err(reason)`: refused; the hooks that had allowed were told `done(NoEffect)`.
     pub(crate) fn before(&mut self, run: &mut Run, op: &mut Op) -> Result<(), String> {
         for i in 0..self.hooks.len() {
-            if !self.hooks[i].ops().contains(&op.name) {
+            if !self.hooks[i].ops().contains_kind(&op.name, run.write) {
                 continue;
             }
             run.cx.scratch = std::mem::take(&mut run.slots[i]);
@@ -371,6 +510,10 @@ pub struct Planned {
     pub targets: Vec<OwnedTarget>,
 }
 pub fn plan(db: &mut dyn Db, env: &dyn crate::Env, scope: Option<Scope>, scopes: crate::Scopes, body: &str, models: &mut crate::Models) -> Vec<Planned> {
+    plan_addon(db, env, scope, scopes, None, body, models)
+}
+/// [`plan`] for a host that serves an add-on's tools too (their calls are planned like the built-in ones; none of them runs).
+pub fn plan_addon(db: &mut dyn Db, env: &dyn crate::Env, scope: Option<Scope>, scopes: crate::Scopes, addon: Option<&mut dyn crate::AddOn>, body: &str, models: &mut crate::Models) -> Vec<Planned> {
     struct Planner(Vec<Planned>);
     impl Hook for Planner {
         fn before(&mut self, cx: &mut Ctx, op: &mut Op) -> Verdict {
@@ -381,7 +524,7 @@ pub fn plan(db: &mut dyn Db, env: &dyn crate::Env, scope: Option<Scope>, scopes:
     let mut p = Planner(Vec::new());
     let mut chain = Chain::new("");
     chain.push(&mut p);
-    crate::handle_hooked(db, env, &mut crate::authz::Access { scopes, scope, authorizer: None }, &mut chain, body, models);
+    crate::handle_hooked_addon(db, env, &mut crate::authz::Access { scopes, scope, authorizer: None }, &mut chain, addon, body, models);
     drop(chain);
     p.0
 }

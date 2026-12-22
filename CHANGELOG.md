@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.5.1
+
+- **Add-on operations under the hook chain.** `Chain::run_op(db, env, OpDesc, f)` runs an add-on crate's own operation exactly as a
+  built-in tool runs: `before` (deny, rewrite the arguments, narrow the scope), the closure (a write inside one storage
+  transaction together with every hook's `in_txn`), `after` on a `notes` array in the result, then `error` and `done`. Hook
+  selection by operation name (`OpSet`, with `"writes"` / `"reads"` following the `OpKind` the add-on declares) and `FailPolicy`
+  work as for built-ins, so hooks from `--hooks FILE`, `SMRITI_HOOKS` and the Cloudflare list apply to add-on operations.
+- **Add-on MCP tools.** `AddOn` and `handle_hooked_addon` (and `hooks::plan_addon` for hosts that plan first) list an add-on's
+  tools next to the built-in ones and send every call through `run_op`. `OpSet::contains_kind` is new.
+- **`smriti-server` is also a library** (`smriti_server::hookcfg`), so a host that serves add-on operations can read the same hook list.
+- **Hook contract.** `docs/HOOKS.md` has an exact "Remote hook contract" (fields, status codes, timeouts, retries, order) and
+  `docs/hook-contract.json` is a fixture of every request and reply, checked by `crates/smriti-server/tests/hook_contract.rs`.
+- **Fix (local server):** a remote `/after` reply without a `notes` array was read as "keep nothing" even for a fail-open hook. It is now a
+  failure, as on Cloudflare: fail-closed removes the notes, fail-open leaves them.
+- The crates and the Worker package are version 0.5.1.
+
 ## 0.5.0
 
 - **Hooks.** Smriti keeps an ordered list of hooks that every operation passes through. A hook is one object with optional

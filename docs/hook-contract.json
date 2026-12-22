@@ -1,0 +1,36 @@
+{
+  "_about": "The wire contract of a remote hook (docs/HOOKS.md, 'Remote hook contract'). Each section is one POST: the exact JSON a hook receives and the replies it may give. '<request_id>' stands for any string; it is the same in every call of one operation. Checked by crates/smriti-server/tests/hook_contract.rs.",
+  "before": {
+    "request": {
+      "request_id": "<request_id>",
+      "principal": "local",
+      "op": {
+        "name": "memory_remember",
+        "args": {"text": "Synthetic note one", "kind": "fact", "subject": "demo"},
+        "targets": [{"kind": "fact", "subject": "demo", "id": ""}],
+        "scope": null
+      }
+    },
+    "reply_allow": {"verdict": "allow"},
+    "reply_allow_rewrite": {"verdict": "allow", "args": {"text": "Synthetic note one (checked)", "kind": "fact", "subject": "demo"}, "scope": {"subjects": ["demo"], "kinds": null}},
+    "reply_deny": {"verdict": "deny", "reason": "over budget"}
+  },
+  "after": {
+    "request": {
+      "request_id": "<request_id>",
+      "principal": "local",
+      "op": "memory_search",
+      "output": {"notes": [{"key": "k1", "kind": "fact", "subject": "demo", "text": "Synthetic note one"}, {"key": "k2", "kind": "fact", "subject": "demo", "text": "Synthetic note two"}]}
+    },
+    "reply": {"notes": [{"key": "k1", "text": "Synthetic [redacted] one"}]}
+  },
+  "done": {
+    "request": {"request_id": "<request_id>", "principal": "local", "op": "memory_remember", "outcome": "effect"},
+    "request_no_effect": {"request_id": "<request_id>", "principal": "local", "op": "memory_remember", "outcome": "no_effect"},
+    "reply": {}
+  },
+  "error": {
+    "request": {"request_id": "<request_id>", "principal": "local", "op": "memory_remember", "error": "<message>"},
+    "reply": {}
+  }
+}
