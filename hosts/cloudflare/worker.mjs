@@ -337,6 +337,9 @@ export class SmritiStore extends DurableObject {
     }
     this.memo.clear(); queryCache.clear();
     await this.ctx.storage.deleteAll(); await this.ctx.storage.deleteAlarm();
+    // The wasm remembers that the tables are made: a fresh instance makes them again for the next call.
+    this.instance = new WebAssembly.Instance(wasmModule, { env: this.imports() });
+    this.exports = this.instance.exports;
     return { erased: true };
   }
   /// Proofs only (reached only through the SMRITI_TEST_OPS route): runs statements on the object's store, then has the wasm make its tables
