@@ -177,6 +177,21 @@ pub struct Written {
     pub new: bool,
 }
 
+/// How a note is named wherever it is listed: its key, its kind and its subject (`OWN_SUBJECT` when it has none).
+/// What a delete reports, and what a search or export shows for the same note.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteRef {
+    pub key: String,
+    pub kind: String,
+    pub subject: String,
+}
+impl NoteRef {
+    pub fn of(item: &Item) -> NoteRef {
+        let subject = if item.subject.is_empty() { OWN_SUBJECT } else { &item.subject };
+        NoteRef { key: item.key.clone(), kind: item.kind.clone(), subject: subject.to_string() }
+    }
+}
+
 /// A note as stored.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
@@ -281,7 +296,20 @@ pub fn create(db: &mut dyn Db) -> Result<()> {
     for statement in all.into_iter().flatten() {
         db.exec(statement, &[])?;
     }
+    secure_index(db);
     Ok(())
+}
+
+/// Makes the keyword index remove a note's words from its pages when the note leaves it (FTS5 `secure-delete`); without it a
+/// deleted note's words stay in the index until a later merge. Set once per store, followed by one rewrite of the index so
+/// that words removed before are gone too. A SQLite that does not know the option keeps the old behaviour.
+fn secure_index(db: &mut dyn Db) {
+    if db.query("SELECT 1 FROM smriti_mem_fts_config WHERE k = 'secure-delete'", &[]).is_ok_and(|r| !r.is_empty()) {
+        return;
+    }
+    if db.exec("INSERT INTO smriti_mem_fts(smriti_mem_fts, rank) VALUES('secure-delete', 1)", &[]).is_ok() {
+        let _ = db.exec("INSERT INTO smriti_mem_fts(smriti_mem_fts) VALUES('optimize')", &[]);
+    }
 }
 
 fn meta(db: &mut dyn Db, k: &str) -> Result<Option<String>> {
@@ -359,7 +387,7 @@ fn item_of(row: &[Sql]) -> Result<Item> {
             _ => State::Forgotten,
         },
         superseded_by: row.get(10).and_then(Sql::text).map(str::to_string),
-        has_vector: int(11)? != 0,
+        has_vector: int(11)? == 1,
     })
 }
 const ITEM: &str = "SELECT i.id, i.key, i.subject, s.name, i.kind, i.body, i.keys, i.valid_from_ms, i.valid_to_ms, i.state, i.superseded_by, i.vec FROM smriti_mem_item i JOIN smriti_mem_section s ON s.code = i.section";
@@ -487,6 +515,10 @@ pub fn supersede(
     check_note(cfg, &note)?;
     tx(db, |db| {
         let old = get(db, old_key)?.ok_or_else(|| err("No note to supersede"))?;
+        let whose = |s: &str| if s.is_empty() { OWN_SUBJECT.to_string() } else { s.to_string() };
+        if whose(&old.subject) != whose(note.subject) {
+            return Err(err("Only the subject's own note can supersede it"));
+        }
         if old.state != State::Live || old.section != note.section || old.key == note.key {
             return Err(err(
                 "Only a live note in the same section can be superseded by another key",
@@ -504,8 +536,30 @@ pub fn supersede(
             ],
         )?;
         crate::links::move_note(db, old_key, note.key, at_ms)?;
+        heal_index(db)?;
         Ok(written)
     })
+}
+
+/// SQLite before 3.53 (seen in 3.45.1 and 3.46.0; 3.53.2 is sound) can write a malformed page when an FTS5 `secure-delete`
+/// empties it. After a note left the keyword index on such a SQLite, the index is checked and, if it is not sound, built again
+/// from the live notes (which also leaves no word of the others behind). A newer SQLite, or a host that does not tell its
+/// version, pays nothing; an old one reads the index once per delete, and every live note when it has to be built again.
+pub(crate) fn heal_index(db: &mut dyn Db) -> Result<()> {
+    let Ok(rows) = db.query("SELECT sqlite_version()", &[]) else { return Ok(()) };
+    let mut v = rows.first().and_then(|r| r.first()).and_then(Sql::text).unwrap_or("").split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    let old = matches!((v.next(), v.next()), (Some(3), Some(minor)) if minor < 53);
+    if !old {
+        return Ok(());
+    }
+    // Inside a transaction the delete is still pending: it is written out first, so that the check reads what will be stored.
+    let _ = db.exec("INSERT INTO smriti_mem_fts(smriti_mem_fts) VALUES('flush')", &[]);
+    if db.exec("INSERT INTO smriti_mem_fts(smriti_mem_fts) VALUES('integrity-check')", &[]).is_ok() {
+        return Ok(());
+    }
+    db.exec("INSERT INTO smriti_mem_fts(smriti_mem_fts) VALUES('delete-all')", &[])?;
+    db.exec("INSERT INTO smriti_mem_fts(rowid, body, keys) SELECT id, body, keys FROM smriti_mem_item WHERE state = 0", &[])?;
+    Ok(())
 }
 
 /// Takes a live note out of the keyword index and zeroes its vector slot.
@@ -521,7 +575,45 @@ fn unindex(db: &mut dyn Db, item: &Item) -> Result<()> {
     if item.has_vector {
         clear_vector(db, item.id)?;
     }
+    stale_successor(db, item)
+}
+
+/// A store that embeds a chat message together with the one before it (`SMRITI_INDEX_UNIT=round`, see [`missing_round`])
+/// holds a note's words in the next message's vector too: when the note goes, that vector is destroyed and computed again.
+/// `vec = -1` also refuses a vector computed before the note went and stored after.
+fn stale_successor(db: &mut dyn Db, item: &Item) -> Result<()> {
+    let Some((tag, _)) = crate::context::chat_line(&item.key) else { return Ok(()) };
+    if meta(db, "round_vectors")?.is_none() {
+        return Ok(());
+    }
+    let rows = db.query(
+        "SELECT id, key FROM smriti_mem_item WHERE id > ? AND id <= ? AND state = 0 ORDER BY id",
+        &[item.id.into(), (item.id + crate::context::BACK).into()],
+    )?;
+    let next = rows.iter().find(|r| r.get(1).and_then(Sql::text).and_then(crate::context::chat_line).is_some_and(|(t, _)| t == tag));
+    if let Some(id) = next.and_then(|r| r.first()).and_then(Sql::int) {
+        clear_vector(db, id)?;
+        db.exec("UPDATE smriti_mem_item SET vec = -1 WHERE id = ?", &[id.into()])?;
+    }
     Ok(())
+}
+
+/// [`missing_vectors`] for a store indexed by exchange: a chat message's text to embed is the message before it (same chat,
+/// no silence over `gap_ms`) and then its own. The note itself is unchanged and no row is added.
+pub fn missing_round(db: &mut dyn Db, limit: usize, gap_ms: i64) -> Result<Vec<(i64, String)>> {
+    let mut todo = missing_vectors(db, limit)?;
+    let mut any = false;
+    for (id, text) in &mut todo {
+        if let Some(prev) = crate::context::previous(db, *id, gap_ms)? {
+            let short: String = prev.chars().take(2000).collect();
+            *text = format!("{short}\n{text}");
+            any = true;
+        }
+    }
+    if any && meta(db, "round_vectors")?.is_none() {
+        db.exec("INSERT INTO smriti_mem_meta(k, v) VALUES('round_vectors', '1')", &[])?;
+    }
+    Ok(todo)
 }
 
 /// Forgets a note: out of both indexes, body emptied, vector bytes zeroed, key kept as a tombstone.
@@ -551,6 +643,7 @@ pub fn forget(db: &mut dyn Db, key: &str, at_ms: i64) -> Result<bool> {
             "UPDATE smriti_mem_item SET body = '', keys = '', state = ?, valid_to_ms = ?, vec = 0 WHERE id = ?",
             &[FORGOTTEN.into(), at_ms.into(), item.id.into()],
         )?;
+        heal_index(db)?;
         Ok(true)
     })
 }
@@ -695,12 +788,15 @@ fn clear_vector(db: &mut dyn Db, id: i64) -> Result<()> {
 pub fn put_vector(db: &mut dyn Db, cfg: &Config, id: i64, model: &str, v: &[f32]) -> Result<()> {
     tx(db, |db| {
         let rows = db.query(
-            "SELECT section, state FROM smriti_mem_item WHERE id = ?",
+            "SELECT section, state, vec FROM smriti_mem_item WHERE id = ?",
             &[id.into()],
         )?;
         let row = rows.first().ok_or_else(|| err("No such note"))?;
         if row.get(1).and_then(Sql::int) != Some(LIVE) {
             return Err(err("Only a live note takes a vector"));
+        }
+        if row.get(2).and_then(Sql::int) == Some(-1) {
+            return Err(err("Only a live note takes a vector computed from its current context"));
         }
         let code = row
             .first()
@@ -713,9 +809,15 @@ pub fn put_vector(db: &mut dyn Db, cfg: &Config, id: i64, model: &str, v: &[f32]
 /// Live notes with no vector, oldest first: what a host embeds later.
 pub fn missing_vectors(db: &mut dyn Db, limit: usize) -> Result<Vec<(i64, String)>> {
     let rows = db.query(
-        "SELECT id, body FROM smriti_mem_item WHERE state = 0 AND vec = 0 ORDER BY id LIMIT ?",
+        "SELECT id, body, vec FROM smriti_mem_item WHERE state = 0 AND vec <= 0 ORDER BY id LIMIT ?",
         &[(limit as i64).into()],
     )?;
+    // A stale mark is taken off as the note is handed out: the vector computed from here on may be stored.
+    for r in rows.iter().filter(|r| r.get(2).and_then(Sql::int) == Some(-1)) {
+        if let Some(id) = r.first().and_then(Sql::int) {
+            db.exec("UPDATE smriti_mem_item SET vec = 0 WHERE id = ?", &[id.into()])?;
+        }
+    }
     rows.iter()
         .map(|r| {
             Ok((
@@ -1069,6 +1171,7 @@ pub fn add_keys(db: &mut dyn Db, cfg: &Config, key: &str, extra: &str) -> Result
                 keys.as_str().into(),
             ],
         )?;
+        heal_index(db)?;
         Ok(())
     })
 }

@@ -2,6 +2,7 @@
 //! Cloudflare object runs; this file is the SQLite file, the two transports and the sign-in.
 use smriti_server::hookcfg;
 mod models;
+mod webhook;
 use models::{HttpChat, HttpEmbed, Role};
 use smriti_memory::native::Native;
 use sha2::{Digest, Sha256};
@@ -22,6 +23,7 @@ smriti import FILE [--db FILE] [--chat NAME] [--day-first|--month-first]   add a
 smriti erase  [--db FILE] --yes                                      destroy the whole store\n  \
 smriti reembed [--db FILE]                                          embed every note again (after changing the embedding model)\n  \
 smriti token  [--db FILE]                                            print the token file's path\n\n\
+delete notification: SMRITI_DELETE_WEBHOOK_URL (and optionally SMRITI_DELETE_WEBHOOK_SECRET) posts the notes a delete or erase removed (docs/DELETE-WEBHOOK.md)\n\n\
 hooks: a JSON list of built-ins (redact, audit, notify:URL) and remote hooks, from --hooks FILE or $SMRITI_HOOKS (docs/HOOKS.md)\n\n\
 The file defaults to $SMRITI_DB, else ~/.smriti/smriti.db. The token is $SMRITI_TOKEN, else the file <db>.token.\n\n\
 models (environment; each role is an OpenAI-compatible endpoint, URL `ollama` for a local Ollama):\n  \
@@ -30,7 +32,24 @@ SMRITI_CHAT_URL / _MODEL / _KEY    cited answers, and the brain when it has no m
 SMRITI_BRAIN_URL / _MODEL / _KEY   the brain (facts, takes, contradictions, pages); what is unset is the chat role's, so a cheap model can\n  \
                                    read notes while a better one answers, or the reverse; its own URL brings its own key\n  \
 SMRITI_BRAIN=off                   no brain: search and cited answers still work; default on\n  \
-SMRITI_EMBED_FLOOR=0.3             the least similarity a vector hit needs (default off)";
+SMRITI_EMBED_FLOOR=0.3             the least similarity a vector hit needs (default off)\n  \
+SMRITI_EMBED_DIMS=512              vector width kept (16 to 1024, default 1024; changing it re-embeds every note)\n  \
+SMRITI_EMBED_BATCH=32              texts per embeddings request (1 to 100); SMRITI_EMBED_URL=workers-ai uses Cloudflare Workers AI (SMRITI_EMBED_ACCOUNT)\n  \
+SMRITI_QUERY_CACHE=256             recent query embeddings kept (0 = off)\n  \
+SMRITI_SEARCH_MODE / _ANSWER_MODE  notes (default) or snippets: what a search result, or the answer's reader, is given per note\n  \
+SMRITI_SNIPPET_CHARS=400           the most characters of a note in snippets mode; SMRITI_SEARCH_LIMIT=5 default hits; SMRITI_PROMPT_STABLE=1 same system prompt each call\n  \
+SMRITI_IMPORT_UNIT / _WINDOW / _OVERLAP / _GAP_MIN   chat import: message (default), window or session; window size, shared messages, minutes of silence that end a session\n  \
+SMRITI_FUSION_KEYWORD / _VECTOR / _RRF_C, SMRITI_KEYWORD_MODE / _STOP   hybrid ranking weights (1 / 2 / 10) and keyword expression (or_bigram / large)\n  \
+SMRITI_FACT_OPS=all                all, or add: facts are only added, none updated or ended\n  \
+SMRITI_READ=auto                   notes, facts or auto: what a read is answered from\n  \
+SMRITI_FACT_BUDGET=1958            most characters a facts or auto read returns (SMRITI_FACT_SHARE=65)\n  \
+SMRITI_LIST_SHARE=85               the facts' part when a list or a count is asked (SMRITI_ALIKE_COSINE=100, _WORDS=100: off)\n  \
+SMRITI_RERANK=off                  workers-ai (SMRITI_RERANK_ACCOUNT, _KEY, _MODEL) or a URL: reorders the best SMRITI_RERANK_TOP=60 facts\n  \
+SMRITI_CONTEXT_ROUNDS=0            chat messages read on each side of a match (0 to 3)\n  \
+SMRITI_CONTEXT_CHARS=200           most characters of one neighbouring message\n  \
+SMRITI_CONTEXT_BUDGET=1200         most characters of all neighbouring messages of one read\n  \
+SMRITI_INDEX_UNIT=message          round: a chat message's vector also covers the one before it (run reembed after changing it)\n  \
+SMRITI_TIME_QUERY=rules, SMRITI_DEDUPE=on, SMRITI_SESSION_MAX=0, SMRITI_READ_MODE=plain   a named time first; same-day repeats dropped; hits per session; con: the reader notes each dated note first";
 
 /// The embedding role and the width its vectors are stored at, found by asking the model once at start.
 struct Setup {
@@ -38,12 +57,18 @@ struct Setup {
     chat: Option<Role>,
     /// The role the brain's cycle reads notes with: SMRITI_BRAIN_URL / _MODEL / _KEY, else the chat role.
     brain_role: Option<Role>,
+    /// SMRITI_RERANK: the cross-encoder that reorders the best facts of a read (default none).
+    rerank: Option<models::Reranker>,
     dim: std::sync::atomic::AtomicUsize,
     floor: Option<f32>,
     /// SMRITI_BRAIN=off turns the brain off (default on).
     brain: bool,
-    /// The last 256 query embeddings, by model and text (a repeated question costs no model call).
+    /// The recent query embeddings (LRU, SMRITI_QUERY_CACHE entries, default 256, 0 = off): a repeated question costs no model call.
     cache: models::Cache,
+    /// The widest vector kept (SMRITI_EMBED_DIMS, 16 to 1024, default 1024): longer vectors are cut and renormalised (Matryoshka models).
+    dims_cap: usize,
+    /// Read defaults: SMRITI_SEARCH_MODE, SMRITI_ANSWER_MODE, SMRITI_SNIPPET_CHARS, SMRITI_SEARCH_LIMIT, SMRITI_PROMPT_STABLE.
+    read: smriti_mcp::cheap::ReadCfg,
     /// What the embedding model is doing, for /health: off, probing, ready, or unreachable (with the reason).
     embed_state: Mutex<String>,
 }
@@ -56,7 +81,20 @@ impl Setup {
     }
     /// Reads the settings only: the server listens first and probes in the background (`probe`), so a slow model never delays start.
     fn quick() -> Setup {
-        let embed = Role::from_env("EMBED");
+        let mut embed = Role::from_env("EMBED");
+        let dims_cap = match std::env::var("SMRITI_EMBED_DIMS").ok().filter(|v| !v.trim().is_empty()) {
+            None => 1024,
+            Some(v) => match v.trim().parse::<usize>() {
+                Ok(n) if (16..=1024).contains(&n) => n,
+                _ => {
+                    eprintln!("smriti: SMRITI_EMBED_DIMS={v} is not 16 to 1024; kept 1024");
+                    1024
+                }
+            },
+        };
+        if let Some(r) = embed.as_mut() && dims_cap < 1024 && std::env::var("SMRITI_EMBED_API_DIMS").is_ok_and(|v| v == "1") {
+            r.api_dims = Some(dims_cap);
+        }
         let state = if embed.is_some() { "probing" } else { "off" };
         if embed.is_none() {
             eprintln!("smriti: no embedding model set (SMRITI_EMBED_URL, SMRITI_EMBED_MODEL): search is keyword-only");
@@ -75,14 +113,23 @@ impl Setup {
             (Some(r), _) => eprintln!("smriti: brain model: {} at {}", r.model, r.url),
             (None, _) => {}
         }
-        Setup { embed, chat, brain_role, dim: dim.into(), floor, brain: std::env::var("SMRITI_BRAIN").map_or(true, |v| v != "off"), cache: Default::default(), embed_state: Mutex::new(state.to_string()) }
+        let cache_max = std::env::var("SMRITI_QUERY_CACHE").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(256, |n| n.min(100_000));
+        let (read, warnings) = smriti_mcp::cheap::ReadCfg::from_lookup(&|k| std::env::var(k).ok());
+        for w in warnings {
+            eprintln!("smriti: {w}");
+        }
+        let rerank = models::Reranker::from_env();
+        if rerank.is_some() {
+            eprintln!("smriti: reranking on (SMRITI_RERANK)");
+        }
+        Setup { rerank, embed, chat, brain_role, dim: dim.into(), floor, brain: std::env::var("SMRITI_BRAIN").map_or(true, |v| v != "off"), cache: std::sync::Arc::new(Mutex::new(smriti_mcp::cheap::QueryCache::new(cache_max))), dims_cap, read, embed_state: Mutex::new(state.to_string()) }
     }
     /// Asks the embedding model once for the width of its vectors. Until it answers, calls are keyword-only.
     fn probe(&self) -> bool {
         let Some(r) = &self.embed else { return false };
         match r.embed_one("dimension probe") {
             Ok(v) => {
-                self.dim.store(v.len().min(1024), std::sync::atomic::Ordering::Relaxed);
+                self.dim.store(v.len().min(self.dims_cap), std::sync::atomic::Ordering::Relaxed);
                 *self.embed_state.lock().unwrap_or_else(|p| p.into_inner()) = "ready".into();
                 eprintln!("smriti: embeddings on: {} at {} ({} dims stored); search is keyword plus vector", r.model, r.url, self.dim());
                 true
@@ -100,10 +147,11 @@ impl Setup {
     /// Runs `work` with this call's models; also returns the milliseconds spent in model calls (kept apart from store time).
     fn with<T>(&self, work: impl FnOnce(&mut Models) -> T) -> (T, f64) {
         // Until the model has answered once its width is unknown, and calls are keyword-only.
-        let mut e = self.embed.clone().filter(|_| self.dim() > 0).map(|r| HttpEmbed { role: r, cache: self.cache.clone(), ms: 0.0 });
+        let mut e = self.embed.clone().filter(|_| self.dim() > 0).map(|r| HttpEmbed { role: r, cache: self.cache.clone(), dim: self.dim(), ms: 0.0 });
         let mut c = self.chat.clone().map(|r| HttpChat { role: r, ms: 0.0 });
+        let mut r = self.rerank.clone();
         let out = {
-            let mut m = Models { embed: e.as_mut().map(|e| e as &mut dyn smriti_memory::Embedder), chat: c.as_mut().map(|c| c as &mut dyn smriti_mcp::Chat), dim: self.dim(), brain: self.brain, floor: self.floor };
+            let mut m = Models { rerank: r.as_mut().map(|r| r as &mut dyn smriti_mcp::Rerank), embed: e.as_mut().map(|e| e as &mut dyn smriti_memory::Embedder), chat: c.as_mut().map(|c| c as &mut dyn smriti_mcp::Chat), dim: self.dim(), brain: self.brain, floor: self.floor, read: self.read.clone() };
             work(&mut m)
         };
         (out, e.map_or(0.0, |e| e.ms) + c.map_or(0.0, |c| c.ms))
@@ -117,6 +165,27 @@ impl Env for Host {
     }
     fn random(&self, out: &mut [u8]) {
         getrandom::fill(out).expect("the system random source");
+    }
+    fn wants_deleted(&self) -> bool {
+        NOTIFY.get().is_some()
+    }
+}
+
+/// The delete notification (docs/DELETE-WEBHOOK.md): set once at start when `SMRITI_DELETE_WEBHOOK_URL` is.
+static NOTIFY: std::sync::OnceLock<webhook::Webhook> = std::sync::OnceLock::new();
+fn start_notify(db_path: &Path) {
+    let cfg = webhook::Config::from_env().unwrap_or_else(|e| fail(&e));
+    if let Some(cfg) = cfg {
+        let path = db_path.to_path_buf();
+        let _ = NOTIFY.set(webhook::Webhook::start(cfg, move || open(&path)));
+    }
+}
+/// Hands the events for what a call deleted to the notifier (it returns at once).
+fn notify(after: &smriti_mcp::After) {
+    if let Some(w) = NOTIFY.get()
+        && (!after.deleted.is_empty() || !after.updated.is_empty())
+    {
+        w.send(smriti_mcp::webhook::events_of(after, &Host));
     }
 }
 
@@ -142,6 +211,18 @@ fn open(path: &Path) -> Native {
 fn after_erase(db: &mut Native) {
     let _ = db.0.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
     let _ = smriti_mcp::create(db);
+}
+
+/// After a forget or an erase: cached query embeddings go, and after a forget the write-ahead log is folded into the file
+/// (freed pages are already zeroed by `secure_delete`), so no old page image keeps the text.
+fn after_forget(db: &mut Native, setup: &Setup, after: &smriti_mcp::After) {
+    if !after.forgot && !after.erased {
+        return;
+    }
+    setup.cache.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    if after.forgot {
+        let _ = db.0.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
 }
 
 fn token_for(db: &Path) -> String {
@@ -394,6 +475,8 @@ fn serve_connection(mut stream: std::net::TcpStream, db: &Mutex<Native>, setup: 
                     if after.erased {
                         after_erase(&mut db);
                     }
+                    after_forget(&mut db, setup, &after);
+                    notify(&after);
                     match reply {
                         Some(r) => (200, r),
                         None => (202, String::new()),
@@ -451,7 +534,7 @@ fn brain_cycle(db: &Mutex<Native>, setup: &Setup) {
                     });
                     for reply in &replies {
                         let mut d = db.lock().unwrap_or_else(|p| p.into_inner());
-                        if let Err(e) = smriti_mcp::brain_answer(&mut *d, Host.now_ms(), m, reply.as_deref()) {
+                        if let Err(e) = smriti_mcp::brain_answer_with(&mut *d, Host.now_ms(), m, reply.as_deref(), std::env::var("SMRITI_FACT_OPS").ok().as_deref()) {
                             return eprintln!("smriti: the brain's model step failed ({e})");
                         }
                         if reply.is_none() {
@@ -493,7 +576,7 @@ fn background(db: &Mutex<Native>, setup: &Setup, jobs: &Jobs) {
         if want_brain && setup.brain {
             brain_cycle(db, setup);
         }
-        if !want_embed {
+        if !(want_embed || want_brain) {
             continue;
         }
         let Some(role) = setup.embed.as_ref() else { continue };
@@ -502,7 +585,7 @@ fn background(db: &Mutex<Native>, setup: &Setup, jobs: &Jobs) {
             let step: Result<bool, String> = (|| {
                 if setup.dim() == 0 {
                     let v = role.embed_one("dimension probe").map_err(|e| e.to_string())?;
-                    setup.dim.store(v.len().min(1024), Ordering::Relaxed);
+                    setup.dim.store(v.len().min(setup.dims_cap), Ordering::Relaxed);
                     eprintln!("smriti: embedding model reachable now ({} dims stored)", setup.dim());
                 }
                 let dim = setup.dim();
@@ -511,7 +594,7 @@ fn background(db: &Mutex<Native>, setup: &Setup, jobs: &Jobs) {
                     if smriti_mcp::reconcile(&mut *d, &role.model, dim).map_err(|e| e.to_string())? {
                         eprintln!("smriti: the embedding model changed; every note is embedded again");
                     }
-                    smriti_mcp::missing(&mut *d, 32).map_err(|e| e.to_string())?
+                    smriti_mcp::missing_with(&mut *d, role.batch, &setup.read).map_err(|e| e.to_string())?
                 };
                 if todo.is_empty() {
                     return Ok(false);
@@ -604,10 +687,15 @@ fn stdio(db_path: PathBuf, specs: Vec<hookcfg::Spec>, principal: String) {
         if after.erased {
             after_erase(&mut db);
         }
+        after_forget(&mut db, &setup, &after);
+        notify(&after);
         if let Some(r) = reply {
             let _ = writeln!(out, "{r}");
             let _ = out.flush();
         }
+    }
+    if let Some(w) = NOTIFY.get() {
+        w.finish();
     }
 }
 
@@ -670,8 +758,14 @@ fn main() {
     let specs = if matches!(command.as_str(), "serve" | "stdio") { hookcfg::load(hooks_file.as_deref()).unwrap_or_else(|e| fail(&e)) } else { Vec::new() };
     let client_header = if command == "serve" { header_name(&client_header.or_else(|| std::env::var("SMRITI_CLIENT_HEADER").ok()).filter(|v| !v.trim().is_empty()).unwrap_or_else(|| DEFAULT_CLIENT_HEADER.into())).unwrap_or_else(|e| fail(&format!("--client-header: {e}"))) } else { DEFAULT_CLIENT_HEADER.to_string() };
     match command.as_str() {
-        "serve" => serve(db, addr, remote, Arc::new(specs), principal_name(principal), client_header),
-        "stdio" => stdio(db, specs, principal_name(principal)),
+        "serve" => {
+            start_notify(&db);
+            serve(db, addr, remote, Arc::new(specs), principal_name(principal), client_header)
+        }
+        "stdio" => {
+            start_notify(&db);
+            stdio(db, specs, principal_name(principal))
+        }
         "export" => export(db),
         "import" => {
             let file = file.unwrap_or_else(|| fail("import needs a file: smriti import FILE"));
@@ -710,10 +804,15 @@ fn main() {
                 fail("this destroys every note; run again with --yes");
             }
             let mut d = open(&db);
+            start_notify(&db);
             let body = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_erase","arguments":{"confirm":smriti_mcp::ERASE_PHRASE}}}).to_string();
             let (reply, after) = handle(&mut d, &Host, Scopes::ALL, &body, &mut Models::none());
             if after.erased {
                 after_erase(&mut d);
+            }
+            notify(&after);
+            if let Some(w) = NOTIFY.get() {
+                w.finish();
             }
             println!("{}", reply.unwrap_or_default());
         }

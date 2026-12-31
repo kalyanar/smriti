@@ -25,6 +25,11 @@ new_sqlite_classes = ["SmritiStore", "OauthKv"]
 # Secrets (never in this file):
 #   npx wrangler secret put SMRITI_OWNER_SECRET   required: the person's setup secret, asked on the sign-in page
 #   npx wrangler secret put SMRITI_API_TOKEN      optional: a static bearer for scripts that cannot do OAuth
+#   npx wrangler secret put SMRITI_DELETE_WEBHOOK_SECRET   optional: signs the delete webhook (docs/DELETE-WEBHOOK.md)
+#
+# Delete webhook (docs/DELETE-WEBHOOK.md), off until a URL is set:
+#   [vars]
+#   SMRITI_DELETE_WEBHOOK_URL = "https://example.com/smriti-deleted"
 #
 # Models (docs/SPEC-DEPLOY.md 4), all off until set. Embeddings make search find meaning, not only words:
 #   [vars]

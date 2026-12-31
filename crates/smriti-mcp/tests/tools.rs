@@ -92,7 +92,7 @@ fn vectors_and_reembed() {
     let mut toy = Toy;
     let q = |db: &mut Native, tool: &str, args: Value, toy: &mut Toy, dim: usize| -> Value {
         let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":args}}).to_string();
-        let mut m = Models { embed: Some(toy), chat: None, dim, brain: false, floor: None };
+        let mut m = Models { read: Default::default(), embed: Some(toy), chat: None, dim, brain: false, floor: None, rerank: None };
         serde_json::from_str(&handle(db, &e, Scopes::ALL, &body, &mut m).0.unwrap()).unwrap()
     };
     // a note written before any model, then one with
@@ -103,7 +103,7 @@ fn vectors_and_reembed() {
     // no shared word, found by meaning (the note with a vector); the unembedded one is found after the backfill
     let r = q(&mut db, "memory_search", json!({"query":"gardens"}), &mut toy, 8);
     assert_eq!(ok(&r)["vector"], "used");
-    let mut m = Models { embed: Some(&mut toy), chat: None, dim: 8, brain: false, floor: None };
+    let mut m = Models { read: Default::default(), embed: Some(&mut toy), chat: None, dim: 8, brain: false, floor: None, rerank: None };
     assert!(smriti_mcp::has_missing(&mut db).unwrap());
     let (done, _) = smriti_mcp::backfill(&mut db, &mut m, 10).unwrap();
     assert_eq!(done, 1);
@@ -134,7 +134,7 @@ fn answers_rest_on_cited_notes() {
     let ask = |db: &mut Native, reply: &str, q: &str| -> Value {
         let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_answer","arguments":{"question":q}}}).to_string();
         let mut chat = Canned(reply.into());
-        let mut m = Models { embed: None, chat: Some(&mut chat), dim: 0, brain: false, floor: None };
+        let mut m = Models { read: Default::default(), embed: None, chat: Some(&mut chat), dim: 0, brain: false, floor: None, rerank: None };
         serde_json::from_str(&handle(db, &e, Scopes::ALL, &body, &mut m).0.unwrap()).unwrap()
     };
     let good = ask(&mut db, r#"{"answer":"4500 rupees per member","cites":[1]}"#, "club trip budget");
@@ -169,7 +169,7 @@ fn an_open_contradiction_is_support_for_saying_the_notes_disagree() {
     let ask = |db: &mut Native, reply: &str| -> Value {
         let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_answer","arguments":{"question":"When is Meera's violin lesson?"}}}).to_string();
         let mut chat = Canned(reply.into());
-        let mut m = Models { embed: None, chat: Some(&mut chat), dim: 0, brain: true, floor: None };
+        let mut m = Models { read: Default::default(), embed: None, chat: Some(&mut chat), dim: 0, brain: true, floor: None, rerank: None };
         serde_json::from_str(&handle(db, &e, Scopes::ALL, &body, &mut m).0.unwrap()).unwrap()
     };
     // The notes are numbered with the open contradiction first; an answer quoting both values and the notes' keys is supported by it.
@@ -210,7 +210,7 @@ fn notes_can_be_dated_and_stored_many_at_once() {
     let calls = std::rc::Rc::new(Cell::new((0, 0)));
     let mut emb = Counting(calls.clone());
     let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_remember","arguments":{"notes":[{"text":"one"},{"text":"two","at":"2025-01-02"},{"text":"three","kind":"decision"}]}}}).to_string();
-    let mut m = Models { embed: Some(&mut emb), chat: None, dim: 4, brain: false, floor: None };
+    let mut m = Models { read: Default::default(), embed: Some(&mut emb), chat: None, dim: 4, brain: false, floor: None, rerank: None };
     let r: Value = serde_json::from_str(&handle(&mut db, &e, Scopes::ALL, &body, &mut m).0.unwrap()).unwrap();
     assert_eq!(ok(&r)["stored"], 3);
     assert_eq!(ok(&r)["vectors"], 3);
@@ -256,6 +256,7 @@ fn the_answer_prompt_carries_twelve_dated_notes_and_today() {
 fn citation_markers_in_an_answer_are_not_numbers_to_check() {
     use smriti_mcp::answer::{Prepared, finish};
     let p = Prepared {
+        stats: Default::default(),
         question: "When is Meera's violin lesson?".into(),
         notes: vec![
             ("contradiction:1".into(), "Open contradiction, not settled yet: the notes disagree. \"Meera has a violin lesson on Thursday\" (note wa/aaa/1) and \"Meera has a violin lesson on Saturday\" (note wa/aaa/2).".into()),
@@ -288,10 +289,11 @@ fn citation_markers_in_an_answer_are_not_numbers_to_check() {
 #[test]
 fn a_worked_out_number_is_accepted_only_when_it_recomputes_from_the_cited_notes() {
     fn p_clone(p: &smriti_mcp::answer::Prepared) -> smriti_mcp::answer::Prepared {
-        smriti_mcp::answer::Prepared { question: p.question.clone(), notes: p.notes.clone(), messages: p.messages.clone(), today: p.today.clone() }
+        smriti_mcp::answer::Prepared { stats: Default::default(), question: p.question.clone(), notes: p.notes.clone(), messages: p.messages.clone(), today: p.today.clone() }
     }
     use smriti_mcp::answer::{Prepared, finish, split_today};
     let p = Prepared {
+        stats: Default::default(),
         question: "What did the vet and the flea medicine cost?".into(),
         notes: vec![
             ("a".into(), "(2023-04-10) I paid $50 for Lola's vet visit.".into()),
@@ -329,7 +331,7 @@ fn a_worked_out_number_is_accepted_only_when_it_recomputes_from_the_cited_notes(
     assert_eq!(r("$9", "[1, 3]", r#"[{"value":9,"op":"percent","from":[18,50]}]"#)["recorded"], false, "18 is in no note");
     assert_eq!(r("$7.5", "[1, 3]", r#"[{"value":7.5,"op":"product","from":[50,0.15]}]"#)["recorded"], true, "15 percent written 0.15 (15 is in a note)");
     assert_eq!(r("$8.5", "[1, 3]", r#"[{"value":8.5,"op":"product","from":[50,0.17]}]"#)["recorded"], false, "17 is in no note");
-    let q = Prepared { notes: vec![("a".into(), "(2023-02-20) The Sunday mass was on January 2nd. The Ash Wednesday service was on 1 February.".into())], ..p_clone(&p) };
+    let q = Prepared { stats: Default::default(), notes: vec![("a".into(), "(2023-02-20) The Sunday mass was on January 2nd. The Ash Wednesday service was on 1 February.".into())], ..p_clone(&p) };
     assert_eq!(finish(&q, r#"{"answer":"30 days","cites":[1],"derived":{"value":30,"op":"difference","from":["2023-01-02","2023-02-01"]}}"#)["recorded"], true, "two dates under difference are the days between");
     assert_eq!(finish(&q, r#"{"answer":"30 days","cites":[1],"derived":{"value":30,"op":"days","from":["2023-01-03","2023-02-02"]}}"#)["recorded"], false, "3 January is in no note");
     // The caller's day: the aside leaves the question, and the date is the day of the question.
@@ -348,6 +350,7 @@ fn a_worked_out_number_is_accepted_only_when_it_recomputes_from_the_cited_notes(
 fn how_many_days_ago_passes_in_every_shape_the_model_may_reply_in() {
     use smriti_mcp::answer::{Prepared, finish};
     let p = Prepared {
+        stats: Default::default(),
         question: "How many days ago was my dentist appointment?".into(),
         notes: vec![("a".into(), "(2026-03-01) My dentist appointment was on 3 March 2026.".into())],
         messages: serde_json::json!([]),
@@ -392,6 +395,7 @@ fn the_callers_day_reaches_the_prompt_and_the_question_is_what_was_searched() {
 fn numbers_written_as_words_are_checked_like_digits() {
     use smriti_mcp::answer::{Prepared, finish};
     let p = Prepared {
+        stats: Default::default(),
         question: "How long?".into(),
         notes: vec![("a".into(), "(2026-03-01) The trip took twenty-one days and cost four hundred and fifty dollars. I have one dog.".into())],
         messages: serde_json::json!([]),
@@ -410,7 +414,7 @@ fn numbers_written_as_words_are_checked_like_digits() {
     assert_eq!(r("You have one dog"), t, "a lone one is not a claim");
     assert_eq!(r("17days"), f, "a unit stuck to the digits is still a number");
     // Worked out and listed: the words earn what the derived entry earns.
-    let q = Prepared { notes: vec![("a".into(), "(2026-03-03) My dentist appointment was on 3 March 2026.".into())], today: "2026-03-20".into(), question: String::new(), messages: serde_json::json!([]) };
+    let q = Prepared { stats: Default::default(), notes: vec![("a".into(), "(2026-03-03) My dentist appointment was on 3 March 2026.".into())], today: "2026-03-20".into(), question: String::new(), messages: serde_json::json!([]) };
     let d = |a: &str| finish(&q, &format!(r#"{{"answer":"{a}","cites":[1],"derived":[{{"value":17,"op":"days","from":["2026-03-03","2026-03-20"]}}]}}"#))["recorded"].clone();
     assert_eq!(d("seventeen days ago"), t);
     assert_eq!(d("eighteen days ago"), f);
@@ -441,6 +445,7 @@ fn a_question_that_names_a_time_gets_its_window_and_counting_questions_are_recog
 fn a_sum_over_amounts_written_as_words_and_a_share_of_a_whole_recompute() {
     use smriti_mcp::answer::{Prepared, finish};
     let p = Prepared {
+        stats: Default::default(),
         question: "q".into(),
         notes: vec![("a".into(), "(2023-07-02) Three rides on Mako. I packed 5 pairs of shoes and wore 2. The Marvel films took two weeks.".into())],
         messages: serde_json::json!([]),
@@ -460,9 +465,10 @@ fn a_sum_over_amounts_written_as_words_and_a_share_of_a_whole_recompute() {
 /// replies are cut short in a counting question.
 #[test]
 fn a_family_message_is_a_source_and_only_an_assistant_is_marked_assistant() {
-    use smriti_mcp::answer::{is_assistant_name, prepare};
-    assert!(is_assistant_name("Assistant") && is_assistant_name("ChatGPT") && is_assistant_name("Claude") && !is_assistant_name("Meera"));
-    assert!(!is_assistant_name("Kavya") && !is_assistant_name("Joseph") && !is_assistant_name("Maya"));
+    use smriti_mcp::answer::prepare;
+    let role = smriti_memory::brain::own::is_assistant_role;
+    assert!(role("Assistant") && role("assistant ") && !role("Meera"));
+    assert!(!["Claude", "Gemini", "Alexa", "ChatGPT", "Teaching Assistant"].iter().any(|n| role(n)), "a name alone makes no one an assistant");
     let e = E(Cell::new(0), Cell::new(0));
     let notes_for = |chat: String, q: &str, me: &str| -> Vec<String> {
         let mut db = Native::in_memory().unwrap();
@@ -479,12 +485,12 @@ fn a_family_message_is_a_source_and_only_an_assistant_is_marked_assistant() {
     let lesson = notes.iter().find(|t| t.contains("lesson is on Saturday")).expect("the family message is offered");
     assert!(lesson.contains("[Meera] "), "{lesson}");
     assert!(!notes.iter().any(|t| t.contains("[assistant]")), "{notes:?}");
-    assert!(notes.iter().any(|t| t.contains("[you] Please pick up")), "{notes:?}");
+    assert!(notes.iter().any(|t| t.contains("[you] ") && t.contains("Asha: Please pick up")), "{notes:?}");
     // An assistant-chat export: the assistant's reply is "[assistant]" and is cut short in a counting question.
     let long = "A long suggestion about violins and lessons. ".repeat(60);
     let ai = format!("16/03/2026, 9:00 am - User: I bought two violins this month.\n16/03/2026, 9:05 am - Assistant: {long}");
     let notes = notes_for(ai, "How many violins did I buy this month?", "User");
-    assert!(notes.iter().any(|t| t.contains("[you] I bought two violins")), "{notes:?}");
+    assert!(notes.iter().any(|t| t.contains("[you] ") && t.contains("User: I bought two violins")), "{notes:?}");
     let reply = notes.iter().find(|t| t.contains("[assistant] ")).expect("the assistant's reply is marked");
     assert!(reply.len() < 900, "an assistant reply is cut short in a counting question: {}", reply.len());
 }
@@ -513,7 +519,7 @@ fn a_refusal_over_a_number_stands_after_one_call_and_unverified_is_only_for_meas
         let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let mut chat = Script { replies: replies.iter().map(|s| s.to_string()).collect(), calls: calls.clone(), seen: seen.clone() };
         let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_answer","arguments":{"question":"What did the vet visit cost in total?","include_unverified":unverified}}}).to_string();
-        let mut m = Models { embed: None, chat: Some(&mut chat), dim: 0, brain: false, floor: None };
+        let mut m = Models { read: Default::default(), embed: None, chat: Some(&mut chat), dim: 0, brain: false, floor: None, rerank: None };
         let v: Value = serde_json::from_str(&handle(db, &e, Scopes::ALL, &body, &mut m).0.unwrap()).unwrap();
         let s = seen.borrow().clone();
         (ok(&v).clone(), calls.get(), s)
@@ -544,7 +550,7 @@ fn a_number_or_a_list_as_the_answer_is_an_answer_not_an_abstention() {
         let calls = std::rc::Rc::new(Cell::new(0));
         let mut chat = Script { replies: vec![reply.to_string()], calls, seen: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())) };
         let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_answer","arguments":{"question":"How many museums did I visit?"}}}).to_string();
-        let mut m = Models { embed: None, chat: Some(&mut chat), dim: 0, brain: false, floor: None };
+        let mut m = Models { read: Default::default(), embed: None, chat: Some(&mut chat), dim: 0, brain: false, floor: None, rerank: None };
         let v: Value = serde_json::from_str(&handle(db, &e, Scopes::ALL, &body, &mut m).0.unwrap()).unwrap();
         ok(&v).clone()
     };
@@ -567,20 +573,21 @@ fn a_number_or_a_list_as_the_answer_is_an_answer_not_an_abstention() {
 #[test]
 fn every_accepted_argument_is_in_the_schema() {
     let accepted: &[(&str, &[&str])] = &[
-        ("memory_search", &["query", "limit", "scope", "since", "until", "time_of_day"]),
+        ("memory_search", &["query", "limit", "mode", "context", "read", "today", "scope", "since", "until", "time_of_day"]),
         ("memory_item", &["key", "scope"]),
         ("memory_export", &["after", "limit", "scope", "since", "until", "time_of_day"]),
-        ("memory_answer", &["question", "include_unverified", "scope"]),
+        ("memory_answer", &["question", "mode", "context", "read", "read_mode", "include_unverified", "scope"]),
         ("memory_pages", &["slug"]),
         ("memory_people", &[]),
         ("memory_facts", &["limit"]),
-        ("memory_import_chat", &["text", "me", "date_order", "from_line"]),
+        ("memory_import_chat", &["text", "me", "assistants", "date_order", "from_line", "unit", "window", "overlap"]),
         ("memory_resolve", &["id", "side"]),
         ("memory_person", &["action", "person", "into"]),
-        ("memory_remember", &["text", "kind", "at", "subject", "notes"]),
+        ("memory_remember", &["text", "kind", "at", "subject", "notes", "facts", "take_lens"]),
         ("memory_update", &["key", "text"]),
         ("memory_forget", &["key"]),
         ("memory_erase", &["confirm"]),
+        ("memory_hint", &["kind", "take_lens", "instruction", "only"]),
     ];
     let list = smriti_mcp::tools_list(Scopes::ALL);
     let tools = list["tools"].as_array().unwrap();
@@ -659,4 +666,60 @@ fn search_and_export_take_a_period_and_a_time_of_day() {
         let t = r["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == name).unwrap();
         for p in ["since", "until", "time_of_day"] { assert!(t["inputSchema"]["properties"][p].is_object(), "{name} {p}") }
     }
+}
+
+#[test]
+fn import_chat_takes_a_unit_and_reports_notes() {
+    let e = E(Cell::new(0), Cell::new(0));
+    let chat = "15/03/2026, 9:00 am - Asha: Pottery class today.\n15/03/2026, 9:01 am - Ravi: Fun?\n15/03/2026, 9:02 am - Asha: Yes.\n17/03/2026, 6:00 pm - Ravi: Kiln?";
+    let run = |args: Value| { let mut db = Native::in_memory().unwrap(); smriti_mcp::create(&mut db).unwrap(); let r = call(&mut db, &e, Scopes::ALL, "memory_import_chat", args).0; (ok(&r).clone(), db) };
+    let (v, _) = run(json!({"text":chat}));
+    assert_eq!((v["added"].as_u64(), v["notes"].as_u64(), v["unit"].as_str()), (Some(4), Some(4), Some("message")), "{v}");
+    let (v, mut db) = run(json!({"text":chat,"unit":"window","window":2}));
+    assert_eq!((v["messages"].as_u64(), v["added"].as_u64(), v["unit"].as_str()), (Some(4), Some(3), Some("window")), "{v}");
+    let s = call(&mut db, &e, Scopes::ALL, "memory_search", json!({"query":"What did Ravi ask about Pottery?"})).0;
+    assert!(ok(&s)["hits"][0]["text"].as_str().unwrap().starts_with("[2026-03-15] Asha: Pottery class today.\nRavi: Fun?"), "{s}");
+    let (v, _) = run(json!({"text":chat,"unit":"session"}));
+    assert_eq!(v["added"], 2, "{v}");
+    let bad = { let mut db = Native::in_memory().unwrap(); smriti_mcp::create(&mut db).unwrap(); call(&mut db, &e, Scopes::ALL, "memory_import_chat", json!({"text":chat,"unit":"bogus"})).0 };
+    assert_eq!(bad["result"]["isError"], true);
+}
+
+#[test]
+fn import_defaults_and_fusion_come_from_the_read_config() {
+    use smriti_mcp::cheap::ReadCfg;
+    let get = |pairs: &'static [(&'static str, &'static str)]| ReadCfg::from_lookup(&move |k| pairs.iter().find(|p| p.0 == k).map(|p| p.1.to_string()));
+    let (c, w) = get(&[]);
+    assert!(w.is_empty());
+    assert_eq!((c.import.unit, c.import.window, c.import.overlap), (smriti_memory::brain::own::Unit::Message, 5, 0));
+    assert_eq!(c.fusion, Default::default());
+    let (c, w) = get(&[("SMRITI_IMPORT_UNIT", "window"), ("SMRITI_IMPORT_WINDOW", "3"), ("SMRITI_FUSION_KEYWORD", "2.5"), ("SMRITI_FUSION_RRF_C", "60"), ("SMRITI_KEYWORD_MODE", "or"), ("SMRITI_KEYWORD_STOP", "small")]);
+    assert!(w.is_empty(), "{w:?}");
+    assert_eq!((c.import.unit, c.import.window), (smriti_memory::brain::own::Unit::Window, 3));
+    let mut cfg = smriti_memory::store::Config::default();
+    c.fusion.apply(&mut cfg);
+    assert_eq!((cfg.w_keyword, cfg.w_vector, cfg.rrf_c, cfg.mode, cfg.stop), (2.5, 2.0, 60.0, smriti_memory::query::Mode::Or, smriti_memory::query::Stop::Small));
+    let (c, w) = get(&[("SMRITI_IMPORT_UNIT", "x"), ("SMRITI_FUSION_VECTOR", "-1"), ("SMRITI_KEYWORD_MODE", "x")]);
+    assert_eq!(w.len(), 3);
+    assert_eq!(c, ReadCfg::default());
+}
+
+/// A correction: `memory_update` adds the new dated note and keeps the old one, read back key by key.
+#[test]
+fn a_correction_is_found_first_and_its_history_is_read_key_by_key() {
+    let mut db = Native::in_memory().unwrap();
+    smriti_mcp::create(&mut db).unwrap();
+    let e = E(Cell::new(1_700_000_000_000), Cell::new(0));
+    let sc = Scopes::ALL;
+    let first = ok(&call(&mut db, &e, sc, "memory_remember", json!({"text":"Bedtime is eight","at":"2023-10-01"})).0)["key"].as_str().unwrap().to_string();
+    let second = ok(&call(&mut db, &e, sc, "memory_update", json!({"key":first,"text":"Bedtime is half past eight"})).0)["key"].as_str().unwrap().to_string();
+    assert_eq!(second, format!("{first}:v2"));
+    let (r, _) = call(&mut db, &e, sc, "memory_search", json!({"query":"bedtime"}));
+    let hits = ok(&r)["hits"].as_array().unwrap().clone();
+    assert_eq!(hits.len(), 1, "a search returns the current note only");
+    assert_eq!(hits[0]["key"], second.as_str());
+    let (r, _) = call(&mut db, &e, sc, "memory_item", json!({"key":first}));
+    let old = ok(&r);
+    assert_eq!((old["state"].as_str(), old["replaced_by"].as_str()), (Some("replaced"), Some(second.as_str())));
+    assert!(old["at_ms"].as_i64() < old["replaced_at_ms"].as_i64(), "both dates are there for the host to say \"since ...\"");
 }

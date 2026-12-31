@@ -216,3 +216,15 @@ test("memory_search and memory_export take since, until and time_of_day on the w
   const bad = JSON.parse(obj.call({ scopes: "smriti:read", body: rpcBody("memory_search", { query: "walk", since: "last week" }), brain: false }).body).result;
   assert.equal(bad.isError, true);
 });
+
+test("after keeps the facts of one note apart", async () => {
+  const hits = ["the hose is in the shed", "the ladder is in the shed"].map((text) => ({ key: "n/a", kind: "note", subject: "me", text }));
+  const wasm = (q) => q.op === "hook_plan" ? { ops: [{ seq: 0, name: "memory_search", args: {}, targets: [] }] }
+    : { body: JSON.stringify({ jsonrpc: "2.0", id: 1, result: { isError: false, structuredContent: { count: 2, hits } } }), finished: [{ seq: 0, effect: true }] };
+  const trim = hook({ "/after": (b) => ({ notes: b.output.notes.filter((n) => !n.text.includes("ladder")).map((n) => ({ ...n, text: n.text.replace("shed", "[x]") })) }) });
+  for (const [entries, want] of [[list([entry("none", hook({ "/after": (b) => ({ notes: b.output.notes }) }))]), hits.map((h) => h.text)], [list([entry("trim", trim)]), ["the hose is in the [x]"]]]) {
+    const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "memory_search", arguments: {} } });
+    const { out } = await hookedRpc(entries, "me", wasm, { scopes: 7, body, common: {} });
+    assert.deepEqual(result(out).structuredContent.hits.map((h) => h.text), want);
+  }
+});

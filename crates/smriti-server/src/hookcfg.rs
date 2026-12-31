@@ -182,12 +182,15 @@ impl Hook for HttpHook {
             }
             Ok(r) => {
                 let keep = r["notes"].as_array().cloned().unwrap_or_default();
-                out.notes.retain(|n| keep.iter().any(|k| k["key"] == n.key.as_str()));
-                for n in out.notes.iter_mut() {
-                    if let Some(t) = keep.iter().find(|k| k["key"] == n.key.as_str()).and_then(|k| k["text"].as_str()) && !n.text.is_empty() {
+                let have: Vec<(&str, &str)> = out.notes.iter().map(|n| (n.key.as_str(), n.text.as_str())).collect();
+                let got: Vec<(&str, &str)> = keep.iter().map(|k| (k["key"].as_str().unwrap_or(""), k["text"].as_str().unwrap_or(""))).collect();
+                let found = smriti_mcp::hooks::match_back(&have, &got);
+                out.notes = std::mem::take(&mut out.notes).into_iter().zip(found).filter_map(|(mut n, at)| {
+                    if let Some(t) = keep[at?]["text"].as_str() && !n.text.is_empty() {
                         n.text = t.to_string();
                     }
-                }
+                    Some(n)
+                }).collect();
             }
             // Closed: nothing leaves that the hook did not clear. Open: the notes stay as they are.
             Err(_) if self.0.failure == FailPolicy::Closed => out.notes.clear(),

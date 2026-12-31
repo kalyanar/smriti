@@ -396,6 +396,7 @@ pub fn title_of(db: &mut dyn Db, target: &str) -> Result<String> {
 
 /// A cited row of the B5 tables as the claim checks read it: `(text, sender, at, holder)`. A fact's sender is who said it (so
 /// "X said" holds), a take's holder is who believes it (so "X thinks" holds), an edge reads as its own words.
+#[allow(clippy::type_complexity)]
 pub fn brain_row(db: &mut dyn Db, r: &str) -> Result<Option<(String, String, Option<i64>, String)>> {
     let Some((kind, key)) = r.split_once(':') else { return Ok(None) };
     let Ok(id) = key.parse::<i64>() else { return Ok(None) };

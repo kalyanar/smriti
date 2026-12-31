@@ -27,6 +27,7 @@ use super::own;
 use super::alias::{self, Book};
 use super::enrich::Names;
 use super::page;
+use super::personal;
 use super::typed;
 use crate::events;
 use crate::json::{self, Value};
@@ -123,6 +124,8 @@ pub struct Msg {
     /// The sender's node and display name (empty when the graph does not name them).
     pub sender: String,
     pub sender_name: String,
+    /// Whether an AI assistant wrote it (only a person's own store reads those).
+    pub assistant: bool,
     pub text: String,
 }
 /// One pair of a judge unit.
@@ -160,6 +163,8 @@ pub struct Ask {
     pub pairs: Vec<Pair>,
     /// The cursor the phase moves to when the unit is applied (an eid, or a pair id).
     pub upto: i64,
+    /// Whether a reply's update, delete and none are honoured (a person's own store). Off: every fact is only added.
+    pub ops: bool,
 }
 
 /// What [`apply`] did.
@@ -198,6 +203,7 @@ fn cursor(db: &mut dyn Db, phase: &str, version: &str, model: &str) -> Result<(i
     )?;
     Ok(r.first().map_or((0, 0, 0), |r| (t(r, 0).parse().unwrap_or(0), n(r, 1), n(r, 2))))
 }
+#[allow(clippy::too_many_arguments)]
 fn set_cursor(db: &mut dyn Db, subject: &str, phase: &str, version: &str, model: &str, at: i64, attempts: i64, next_at: i64, now_ms: i64) -> Result<()> {
     db.exec(
         "DELETE FROM smr_cycle WHERE unit = ? AND prompt_version = ? AND model = ?",
@@ -219,6 +225,7 @@ fn set_cursor(db: &mut dyn Db, subject: &str, phase: &str, version: &str, model:
     )?;
     Ok(())
 }
+#[allow(clippy::too_many_arguments)]
 fn ledger(db: &mut dyn Db, subject: &str, ask: &Ask, model: &str, status: &str, attempts: i64, error: &str, now_ms: i64) -> Result<()> {
     db.exec(
         "INSERT OR REPLACE INTO smr_cycle(unit, input_hash, prompt_version, model, subject, phase, status, attempts, error_code, recorded_ms) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -238,6 +245,18 @@ fn ledger(db: &mut dyn Db, subject: &str, ask: &Ask, model: &str, status: &str, 
     Ok(())
 }
 
+// ---- the phases ---------------------------------------------------------------------------------------------------
+
+/// The message phases of a store: `(phase, prompt version, system text)`. A person's own store reads facts and takes in one call
+/// ([`personal`]); any other store asks for each apart.
+fn phases(subject: &str) -> &'static [(&'static str, &'static str, &'static str)] {
+    if own::is_self(subject) {
+        &[("facts", personal::VERSION, personal::SYSTEM)]
+    } else {
+        &[("facts", FACTS_VERSION, FACTS_SYSTEM), ("takes", TAKES_VERSION, TAKES_SYSTEM)]
+    }
+}
+
 // ---- what is due -----------------------------------------------------------------------------------------------------
 
 /// Whether the deterministic phases have nothing left that a model unit depends on (every event triaged and counted).
@@ -248,13 +267,17 @@ fn settled(db: &mut dyn Db) -> Result<bool> {
         && rows(db, "SELECT 1 FROM smr_triage WHERE done = 0 LIMIT 1", &[])?.is_empty())
 }
 
+fn job_subject(db: &mut dyn Db) -> Result<String> {
+    Ok(rows(db, "SELECT subject FROM smr_enrich_job WHERE id = 1", &[])?.first().map(|r| t(r, 0)).unwrap_or_default())
+}
+
 /// Whether a model unit is due for `model` now: a worth-while message past the facts or takes cursor, or a pair to judge, not
 /// waiting out a failure. Cheap indexed probes; the texts are read only by [`next_ask`].
 pub fn due(db: &mut dyn Db, now_ms: i64, model: &str) -> Result<bool> {
     if !settled(db)? {
         return Ok(false);
     }
-    for (phase, version) in [("facts", FACTS_VERSION), ("takes", TAKES_VERSION)] {
+    for &(phase, version, _) in phases(&job_subject(db)?) {
         let (at, _, next) = cursor(db, phase, version, model)?;
         if next <= now_ms && !rows(db, "SELECT 1 FROM smr_triage WHERE worth = 1 AND eid > ? LIMIT 1", &[at.into()])?.is_empty() {
             return Ok(true);
@@ -273,7 +296,7 @@ pub fn retry_at(db: &mut dyn Db, now_ms: i64, model: &str) -> Result<Option<i64>
     }
     let mut soonest: Option<i64> = None;
     let mut note = |next: i64| soonest = Some(soonest.map_or(next, |s| s.min(next)));
-    for (phase, version) in [("facts", FACTS_VERSION), ("takes", TAKES_VERSION)] {
+    for &(phase, version, _) in phases(&job_subject(db)?) {
         let (at, _, next) = cursor(db, phase, version, model)?;
         if next > now_ms && !rows(db, "SELECT 1 FROM smr_triage WHERE worth = 1 AND eid > ? LIMIT 1", &[at.into()])?.is_empty() {
             note(next);
@@ -313,7 +336,7 @@ fn judge_budget(db: &mut dyn Db, model: &str, now_ms: i64) -> Result<Budget> {
 }
 
 /// A statement with its numbers and dates blanked: two statements of one family are one sentence about different readings.
-fn family(claim: &str) -> String {
+pub(super) fn family(claim: &str) -> String {
     let mut out = String::new();
     let mut digits = false;
     for c in claim.chars().flat_map(char::to_lowercase) {
@@ -334,11 +357,6 @@ fn family(claim: &str) -> String {
     out.trim().to_string()
 }
 
-/// A name that is an AI assistant, not a person of the household.
-pub fn is_assistant_name(name: &str) -> bool {
-    let l: String = name.chars().flat_map(char::to_lowercase).collect();
-    ["assistant", "chatgpt", "claude", "gemini", "copilot", "bard", "grok", "deepseek", "llama", "mistral"].iter().any(|w| l.contains(w)) || matches!(l.trim(), "ai" | "bot" | "gpt" | "llm" | "model")
-}
 /// A message that tells a story ("Bedtime story for Divya: ..."): its characters are not people on record.
 fn is_story(text: &str) -> bool {
     let l: String = text.chars().take(80).flat_map(char::to_lowercase).collect();
@@ -429,7 +447,8 @@ fn next_ask_at(db: &mut dyn Db, names: &Names, now_ms: i64, model: &str, ahead: 
         return Ok(None);
     }
     let s = names.subject;
-    for (phase, version, system) in [("facts", FACTS_VERSION, FACTS_SYSTEM), ("takes", TAKES_VERSION, TAKES_SYSTEM)] {
+    let personal_store = own::is_self(s);
+    for &(phase, version, system) in phases(s) {
         if ahead.is_some_and(|(p, _)| p != phase) {
             continue;
         }
@@ -444,13 +463,20 @@ fn next_ask_at(db: &mut dyn Db, names: &Names, now_ms: i64, model: &str, ahead: 
             let batch = rows(
                 db,
                 "SELECT eid, src, section, ref, at_ms FROM smr_triage WHERE worth = 1 AND eid > ? ORDER BY eid LIMIT ?",
-                &[at.into(), BATCH_MSGS.into()],
+                &[at.into(), if personal_store { personal::BATCH_MSGS } else { BATCH_MSGS }.into()],
             )?;
             if batch.is_empty() {
                 break;
             }
+            let marked = own::assistants(db)?;
             let mut msgs: Vec<Msg> = Vec::new();
+            // The rows this unit takes: all of the batch, or fewer when their texts fill a call.
+            let (mut taken, mut chars) = (0usize, 0usize);
             for r in &batch {
+                if personal_store && chars >= personal::BATCH_CHARS {
+                    break;
+                }
+                taken += 1;
                 let cite = t(r, 3);
                 let Some((text, _, _)) = page::load(db, &cite, true)? else { continue };
                 let (node, name) = match events::get(db, &t(r, 1))? {
@@ -467,12 +493,21 @@ fn next_ask_at(db: &mut dyn Db, names: &Names, now_ms: i64, model: &str, ahead: 
                 };
                 // What an assistant said, and a story, are no one's facts (the brain notes 8: a fact is what someone said happened or is true);
                 // no model call is spent on them.
-                if is_assistant_name(&name) || (!states_a_record(&text) && (is_story(&text) || continues_story(db, n(r, 0), n(r, 4), &node)?)) {
+                let assistant = node != s && (own::is_assistant_role(&name) || marked.iter().any(|(id, _)| *id == node));
+                // In a person's own store an assistant's advice and plans are kept (as the assistant's); any other store takes no facts from it.
+                if (assistant && !personal_store) || (!states_a_record(&text) && (is_story(&text) || continues_story(db, n(r, 0), n(r, 4), &node)?)) {
                     continue;
                 }
-                msgs.push(Msg { eid: n(r, 0), at_ms: n(r, 4), section: t(r, 2), cite, sender: node, sender_name: name, text: cut(&text, MAX_TEXT) });
+                let max = match (personal_store, assistant) {
+                    (false, _) => MAX_TEXT,
+                    (true, false) => personal::MAX_TEXT,
+                    (true, true) => personal::MAX_REPLY_TEXT,
+                };
+                let text = cut(&text, max);
+                chars += text.len();
+                msgs.push(Msg { eid: n(r, 0), at_ms: n(r, 4), section: t(r, 2), cite, sender: node, sender_name: name, assistant, text });
             }
-            let last = n(batch.last().map_or(&[][..], |r| r), 0);
+            let last = n(batch.get(taken.saturating_sub(1)).map_or(&[][..], |r| r), 0);
             let unit = format!("{phase}:{}-{last}", n(&batch[0], 0));
             let mut input = String::new();
             for m in &msgs {
@@ -499,26 +534,71 @@ fn next_ask_at(db: &mut dyn Db, names: &Names, now_ms: i64, model: &str, ahead: 
                 if ahead.is_some() {
                     return Ok(None);
                 }
-                let ask = Ask { phase: if phase == "facts" { "facts" } else { "takes" }, unit, input_hash, prompt_version: version, system: String::new(), user: String::new(), msgs: Vec::new(), pairs: Vec::new(), upto: last };
+                let ask = Ask { phase: if phase == "facts" { "facts" } else { "takes" }, unit, input_hash, prompt_version: version, system: String::new(), user: String::new(), msgs: Vec::new(), pairs: Vec::new(), upto: last, ops: true };
                 ledger(db, s, &ask, model, "failed", failures, "model_failed", now_ms)?;
                 set_cursor(db, s, phase, version, model, last, 0, 0, now_ms)?;
                 continue;
             }
             let mut user = String::new();
+            if personal_store {
+                let all: String = msgs.iter().map(|m| m.text.as_str()).collect::<Vec<_>>().join("\n");
+                user.push_str(&personal::known(db, &all)?);
+                user.push_str(&context_lines(db, msgs[0].eid)?);
+            }
+            let mut lenses: Vec<String> = Vec::new();
+            let mut told: Vec<String> = Vec::new();
+            let mut asked: Vec<String> = Vec::new();
+            for m in &msgs {
+                let h = if personal_store { hint_of(db, s, m)? } else { super::hints::Hint::default() };
+                let mut note = String::new();
+                if !h.lenses.is_empty() {
+                    note = format!("; {} takes: {}", if h.only { "look only for" } else { "also look for" }, h.lenses.join(", "));
+                }
+                if !h.instruction.is_empty() {
+                    let line = format!("Messages marked rule {}: {}", told.len() + 1, h.instruction);
+                    let at = told.iter().position(|t| t.ends_with(&h.instruction)).unwrap_or_else(|| {
+                        told.push(line);
+                        told.len() - 1
+                    });
+                    note.push_str(&format!("; rule {}", at + 1));
+                }
+                asked.push(note);
+                for l in h.lenses {
+                    if !lenses.contains(&l) {
+                        lenses.push(l);
+                    }
+                }
+            }
             for (i, m) in msgs.iter().enumerate() {
-                let who = if m.sender_name.is_empty() { "someone".to_string() } else { m.sender_name.clone() };
-                user.push_str(&format!("Message {} (from {who}, {}):\n{}\n\n", i + 1, time::iso_date(m.at_ms.div_euclid(DAY_MS)), m.text));
+                let who = if m.sender_name.is_empty() {
+                    "someone".to_string()
+                } else if personal_store && m.sender == s {
+                    "the owner of these notes".to_string()
+                } else if m.assistant {
+                    "an AI assistant".to_string()
+                } else {
+                    m.sender_name.clone()
+                };
+                let day = m.at_ms.div_euclid(DAY_MS);
+                let weekday = if personal_store { format!("{} ", time::WEEKDAYS[time::weekday_of_day(day) as usize]) } else { String::new() };
+                user.push_str(&format!("Message {} (from {who}, {weekday}{}):\n{}\n\n", i + 1, time::iso_date(day), m.text).replacen("):\n", &format!("{}):\n", asked[i]), 1));
             }
             return Ok(Some(Ask {
                 phase: if phase == "facts" { "facts" } else { "takes" },
                 unit,
                 input_hash,
                 prompt_version: version,
-                system: own::adapt(names.subject, phase, system),
+                system: if personal_store {
+                    let assistant = if msgs.iter().any(|m| m.assistant) { format!("\n{}", personal::ASSISTANT_RULES) } else { String::new() };
+                    personal::system(&lenses.iter().map(String::as_str).collect::<Vec<_>>()) + &assistant + &told.iter().map(|t| format!("\n{t}")).collect::<String>()
+                } else {
+                    own::adapt(names.subject, phase, system)
+                },
                 user,
                 msgs,
                 pairs: Vec::new(),
                 upto: last,
+                ops: true,
             }));
         }
     }
@@ -633,6 +713,7 @@ fn next_ask_at(db: &mut dyn Db, names: &Names, now_ms: i64, model: &str, ahead: 
         msgs: Vec::new(),
         pairs: found,
         upto: last,
+        ops: true,
     };
     if failures >= MAX_ATTEMPTS {
         ledger(db, s, &ask, model, "failed", failures, "model_failed", now_ms)?;
@@ -645,6 +726,22 @@ fn next_ask_at(db: &mut dyn Db, names: &Names, now_ms: i64, model: &str, ahead: 
     Ok(Some(ask))
 }
 
+/// The messages just before a batch, so "it" and "she" are understood; no facts are taken from them.
+fn context_lines(db: &mut dyn Db, first: i64) -> Result<String> {
+    let mut before = rows(db, "SELECT ref FROM smr_triage WHERE eid < ? AND subject = ? ORDER BY eid DESC LIMIT ?", &[first.into(), own::ME.into(), personal::CONTEXT_MSGS.into()])?;
+    before.reverse();
+    let mut out = String::new();
+    for r in &before {
+        if let Some((text, _, _)) = page::load(db, &t(r, 0), true)? {
+            out.push_str(&format!("CONTEXT: {}\n", cut(&text, personal::CONTEXT_TEXT)));
+        }
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
 /// Pairs of facts of one entity within [`PAIR_DAYS`] of each other that the judge has not seen for this model and prompt
 /// version and that no typed pass already flagged, at most `limit`. Indexed by `smr_fact_entity`; bounded by the limit.
 fn pairs(db: &mut dyn Db, model: &str, after: i64, limit: i64) -> Result<Vec<Pair>> {
@@ -654,7 +751,7 @@ fn pairs(db: &mut dyn Db, model: &str, after: i64, limit: i64) -> Result<Vec<Pai
         "SELECT a.id, b.id, a.value_hash, b.value_hash, a.claim, b.claim, a.entity, a.section, b.section, a.attribute || '|' || lower(a.claim_unit), b.attribute || '|' || lower(b.claim_unit), a.attribute, b.attribute, a.valid_from_ms, b.valid_from_ms FROM smr_fact b JOIN smr_fact a \
          ON a.id IN (SELECT x.id FROM smr_fact x WHERE x.subject = b.subject AND x.entity = b.entity AND x.id < b.id AND x.status NOT IN ('rejected', 'merged') \
                        AND b.valid_from_ms BETWEEN x.valid_from_ms - ?1 AND x.valid_from_ms + ?1 ORDER BY x.id DESC LIMIT ?6) \
-         WHERE b.id > ?7 AND b.status NOT IN ('rejected', 'merged') AND a.value_hash != b.value_hash \
+         WHERE b.id > ?7 AND b.status NOT IN ('rejected', 'merged') AND b.extractor != 'brain-model@1/assistant' AND a.value_hash != b.value_hash \
            AND NOT EXISTS (SELECT 1 FROM smr_judge_cache c WHERE c.hash_a = a.value_hash AND c.hash_b = b.value_hash AND c.model = ?2 AND c.prompt_version = ?3 AND c.truncation = ?4) \
            AND NOT EXISTS (SELECT 1 FROM smr_contradiction x WHERE x.subject = a.subject AND x.a = 'fact:' || a.id AND x.b = 'fact:' || b.id) \
          ORDER BY b.id, a.id DESC LIMIT ?5",
@@ -755,7 +852,18 @@ fn cache(db: &mut dyn Db, subject: &str, p: &Pair, model: &str, verdict: &str, s
 
 fn json_of(reply: &str) -> Option<Value> {
     let (a, z) = (reply.find('{')?, reply.rfind('}')?);
-    json::parse(reply.get(a..=z)?).ok()
+    if let Ok(v) = json::parse(reply.get(a..=z)?) {
+        return Some(v);
+    }
+    // A reply cut off by the model's length limit: the items that are whole are kept.
+    let mut end = z + 1;
+    while end > a {
+        if let Ok(v) = json::parse(&format!("{}]}}", &reply[a..end])) {
+            return Some(v);
+        }
+        end = a + reply[a..end - 1].rfind('}')? + 1;
+    }
+    None
 }
 fn num_of(v: &Value, key: &str) -> Option<f64> {
     match v.get(key)? {
@@ -895,10 +1003,15 @@ pub fn apply(db: &mut dyn Db, names: &Names, ask: &Ask, reply: Option<&str>, mod
         let mut book = Book::load(db, s)?;
         match ask.phase {
             "facts" => {
-                for v in list.iter().take(ask.msgs.len() * PER_MSG) {
+                let own_store = own::is_self(s);
+                for v in list.iter().take(ask.msgs.len() * if own_store { personal::PER_MSG } else { PER_MSG }) {
                     match write_fact(db, names, &book, ask, v, now_ms)? {
                         true => out.written += 1,
                         false => out.dropped += 1,
+                    }
+                    // A belief of someone else is also kept as their take.
+                    if own_store && v.text("kind") == "take" {
+                        out.written += i64::from(write_take(db, names, &mut book, ask, v, now_ms)?);
                     }
                 }
             }
@@ -975,16 +1088,99 @@ fn entity_of(book: &Book, names: &Names, about: &str) -> String {
     book.find(about).into_iter().map(|(t, _)| t).find(|t| t.starts_with("person:") || t.starts_with("skill:") || t.starts_with("medicine:")).unwrap_or_else(|| format!("person:{}", names.subject))
 }
 
+/// Who a claim of a person's own store is about: the owner, a person on record, or else the name the model gave (`named:..`), which
+/// is never taken for the owner: nothing said of someone else describes the owner.
+fn own_entity(db: &mut dyn Db, names: &Names, book: &Book, m: &Msg, about: &str, claim: &str, now_ms: i64) -> Result<String> {
+    let me = format!("person:{}", names.subject);
+    let w = squash(about);
+    own::propose_possessives(db, names.subject, &m.cite, &m.text, &m.sender, now_ms)?;
+    if ["me", "i", "myself", "owner", "the owner", "user", "the user", "child"].contains(&w.as_str()) || w == squash(names.subject_name) || own::owner_name(db)?.is_some_and(|o| o == w) {
+        return Ok(me);
+    }
+    if w.is_empty() {
+        return Ok(own::person_named(db, claim)?.map_or(me, |id| format!("person:{id}")));
+    }
+    if let Some(found) = book.find(about).into_iter().map(|(t, _)| t).find(|t| t.starts_with("person:") || t.starts_with("skill:") || t.starts_with("medicine:")) {
+        return Ok(found);
+    }
+    own::propose(db, names.subject, about, &m.cite, &m.text, &m.sender, now_ms)?;
+    Ok(own::person_named(db, about)?.map_or_else(|| format!("named:{w}"), |id| format!("person:{id}")))
+}
+
+/// The extractor a fact stated by the caller carries.
+pub const CALLER: &str = "caller";
+
+/// The hint of the note a message rests on.
+fn hint_of(db: &mut dyn Db, subject: &str, m: &Msg) -> Result<super::hints::Hint> {
+    let key = match m.cite.split_once(':') {
+        Some(("note", k)) => k.to_string(),
+        Some(("event", e)) => rows(db, "SELECT note FROM smriti_mem_event WHERE key = ?", &[e.into()])?.first().and_then(|r| r.first()).and_then(Sql::text).unwrap_or("").to_string(),
+        _ => return Ok(super::hints::Hint::default()),
+    };
+    super::hints::of(db, subject, &key)
+}
+
+/// Whether the caller already stated this claim for this note: nearly the same words.
+fn said_by_caller(db: &mut dyn Db, subject: &str, cite: &str, claim: &str) -> Result<bool> {
+    let words = |t: &str| -> alloc::collections::BTreeSet<String> {
+        t.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 3).map(|w| w.to_lowercase().chars().take(5).collect()).collect()
+    };
+    let new = words(claim);
+    let found = rows(db, "SELECT claim FROM smr_fact WHERE subject = ? AND source = ? AND extractor = ?", &[subject.into(), cite.into(), CALLER.into()])?;
+    Ok(found.iter().filter_map(|r| r.first().and_then(Sql::text)).any(|c| {
+        let old = words(c);
+        let both = old.intersection(&new).count();
+        both * 5 >= (old.len() + new.len() - both) * 3
+    }))
+}
+
+/// A fact the caller states with a note of the owner's: kept in the fact table as `caller`'s, resting on that note. `about` is
+/// who it is about (empty: read from the claim, else the owner); a relative `when` counts from the note's time.
+#[allow(clippy::too_many_arguments)]
+pub fn caller_fact(db: &mut dyn Db, names: &Names, note: &str, section: &str, text: &str, at_ms: i64, claim: &str, about: &str, when: &str, kind: &str, now_ms: i64) -> Result<bool> {
+    let claim = claim.split_whitespace().collect::<Vec<_>>().join(" ");
+    if claim.is_empty() || claim.chars().count() > 240 {
+        return Err(crate::MemoryError("A fact's claim is 1 to 240 characters".into()));
+    }
+    let (claim, mut from) = super::dates::absolute(&claim, at_ms);
+    if !when.trim().is_empty() {
+        from = resolve_when(when, at_ms).or_else(|| super::dates::resolve(when, at_ms));
+    }
+    let kind = if FACT_KINDS.contains(&kind) { kind } else { "fact" };
+    let book = Book::load(db, names.subject)?;
+    let m = Msg { eid: 0, at_ms, section: section.to_string(), cite: format!("note:{note}"), sender: String::new(), sender_name: String::new(), assistant: false, text: text.to_string() };
+    let entity = own_entity(db, names, &book, &m, about, &claim, now_ms)?;
+    let hash = page::digest(&[&squash(&claim)]);
+    if super::withdraw::is_withdrawn(db, names.subject, &claim)? {
+        return Ok(false);
+    }
+    let done = db.exec(
+        "INSERT OR IGNORE INTO smr_fact(subject, section, claim, kind, entity, attributed_to, attribute, valid_from_ms, source, span, extractor, confidence, value_hash, status, recorded_ms) \
+         VALUES(?, ?, ?, ?, ?, '', '', ?, ?, '', ?, 90, ?, 'proposed', ?)",
+        &[names.subject.into(), section.into(), claim.as_str().into(), kind.into(), entity.as_str().into(), from.unwrap_or(at_ms).into(), m.cite.as_str().into(), CALLER.into(), hash.as_str().into(), now_ms.into()],
+    )?;
+    if done > 0 {
+        let id = rows(db, "SELECT id FROM smr_fact WHERE subject = ? AND source = ? AND value_hash = ?", &[names.subject.into(), m.cite.as_str().into(), hash.as_str().into()])?.first().map_or(0, |r| n(r, 0));
+        let people = own::people(db)?;
+        super::names::link(db, names.subject, id, &claim, core::iter::once(about).chain(people.iter().map(|p| p.1.as_str())))?;
+        let _ = crate::store::add_keys(db, &crate::store::Config::default(), note, &claim);
+    }
+    Ok(done > 0)
+}
+
 fn write_fact(db: &mut dyn Db, names: &Names, book: &Book, ask: &Ask, v: &Value, now_ms: i64) -> Result<bool> {
     let Some(m) = msg_of(ask, v) else { return Ok(false) };
     let claim = v.text("claim").trim();
     let quote = v.text("quote");
-    if claim.is_empty() || claim.chars().count() > 240 || !contains_words(&m.text, quote) {
+    // An assistant's list is long: its claim is cut at the limit, not lost.
+    let long = if m.assistant { false } else { claim.chars().count() > 240 };
+    if claim.is_empty() || long || !contains_words(&m.text, quote) {
         return Ok(false);
     }
     // A number in the claim is a number of the message.
     let have = digits_of(&m.text);
-    if digits_of(claim).iter().any(|d| !have.contains(d)) {
+    let own_store = own::is_self(names.subject);
+    if digits_of(claim).iter().any(|d| !have.contains(d) && !(own_store && personal::says_number(&m.text, d))) {
         return Ok(false);
     }
     // Dates by code: the words must be the message's own; the day is code's.
@@ -1004,21 +1200,57 @@ fn write_fact(db: &mut dyn Db, names: &Names, book: &Book, ask: &Ask, v: &Value,
             dated = true;
         }
     }
+    // A person's own store: the claim keeps no relative time word. Code counts it from the message's day and writes the date in, so a
+    // reader never counts it again from the day it reads. The words are the message's own (`when`), read in English (`when_en`).
+    let mut claim = claim.to_string();
+    if own::is_self(names.subject) {
+        let said = if !when.is_empty() && contains_words(&m.text, when) { Some(v.text("when_en").trim()).filter(|w| !w.is_empty()).or(Some(when)) } else { None };
+        if let Some(d) = said.and_then(|w| resolve_when(w, m.at_ms).or_else(|| super::dates::resolve(w, m.at_ms))) {
+            from = d;
+            dated = true;
+        }
+        let (absolute, first) = super::dates::absolute(&claim, m.at_ms);
+        claim = absolute;
+        match first {
+            Some(day) if !dated => {
+                from = day;
+                dated = true;
+            }
+            Some(_) => {}
+            // The model left the time out of the claim: it is put back, at the precision the words have.
+            None => {
+                if let Some(period) = said.and_then(|w| super::dates::named(w, m.at_ms)) {
+                    claim = format!("{} ({period}).", claim.trim_end_matches('.'));
+                }
+            }
+        }
+    }
+    // What an assistant said says so, whatever the model wrote, so it is never read as the owner's.
+    if m.assistant {
+        if !claim.starts_with("Assistant") {
+            claim = format!("Assistant said: {claim}");
+        }
+        claim = cut(&claim, 240);
+    }
+    let claim = claim.as_str();
     let value = v.text("value").trim();
     let mut value = if !value.is_empty() && contains_words(&m.text, value) { value.to_string() } else { String::new() };
     let mut unit = cut(v.text("unit"), 24);
-    let mut kind = if FACT_KINDS.contains(&v.text("kind")) { v.text("kind") } else { "fact" };
+    let mut kind = match v.text("kind") {
+        "take" if own::is_self(names.subject) => "idea",
+        k if FACT_KINDS.contains(&k) => k,
+        _ => "fact",
+    };
     // A typed attribute is read by code from the quoted words (see [`super::typed`]); the model's name for it is a hint. A name code
     // cannot read stays only for a class teacher, whose value must be words of the message.
     let hint = v.text("attribute");
     let typed = typed::detect(quote, hint).or_else(|| typed::detect(claim, hint));
     // A measured score keeps the model's own value and unit; code only marks it a `result` (a trend point, never a clash) and refuses one
     // that is of no skill at all ("4 out of 5 on his own" with nothing before it).
-    if let Some(t) = typed.as_ref().filter(|t| t.attribute == "result") {
-        if t.qualifier.is_empty() {
+    if let Some(t) = typed.as_ref().filter(|t| t.attribute == "result")
+        && t.qualifier.is_empty() {
             return Ok(false);
         }
-    }
     let attribute = match &typed {
         Some(t) if t.attribute == "result" => "result",
         Some(t) => {
@@ -1034,18 +1266,18 @@ fn write_fact(db: &mut dyn Db, names: &Names, book: &Book, ask: &Ask, v: &Value,
         None if hint == "class_teacher" && !value.is_empty() => "class_teacher",
         None => "",
     };
-    let mut entity = entity_of(book, names, v.text("about"));
-    if entity == format!("person:{}", names.subject) {
-        own::propose(db, names.subject, v.text("about"), &m.cite, &m.text, &m.sender, now_ms)?; // an unresolved name of a self-store: a person to confirm
-        own::propose_possessives(db, names.subject, &m.cite, &m.text, &m.sender, now_ms)?;
-        // The fact names a person on record in its own words: it is about them (read from the people rows, so a person just
-        // confirmed by this very message counts).
-        if own::is_self(names.subject)
-            && let Some(id) = own::person_named(db, claim)?
-        {
-            entity = format!("person:{id}");
-        }
+    // An assistant's words are about the assistant: no typed value, no end or update of anything on record.
+    let (kind, attribute) = if m.assistant { ("fact", "") } else { (kind, attribute) };
+    if m.assistant {
+        (value, unit) = (String::new(), String::new());
     }
+    let entity = if m.assistant {
+        if m.sender.is_empty() { "named:assistant".to_string() } else { format!("person:{}", m.sender) }
+    } else if own_store {
+        own_entity(db, names, book, m, v.text("about"), claim, now_ms)?
+    } else {
+        entity_of(book, names, v.text("about"))
+    };
     let attributed = if m.sender.is_empty() { String::new() } else { format!("person:{}", m.sender) };
     let hash = page::digest(&[&squash(claim)]);
     // A claim the owner withdrew is not written again (the brain notes 11.1).
@@ -1053,6 +1285,22 @@ fn write_fact(db: &mut dyn Db, names: &Names, book: &Book, ask: &Ask, v: &Value,
         return Ok(false);
     }
     let confidence = (num_of(v, "confidence").unwrap_or(0.7) * 100.0).clamp(0.0, 90.0) as i64;
+    let op = if own_store && ask.ops && !m.assistant { personal::op(v.text("op"), v.text("target")) } else { personal::Op::Add };
+    // What the model says about a known fact is honoured only where code allows it; otherwise the claim is simply added.
+    match op {
+        personal::Op::Same(target) if personal::may_touch(db, target, &m.section, &entity, &m.cite, m.at_ms)? => {
+            personal::same(db, target, &entity, &attributed, &m.cite, cut(quote, 240).as_str(), now_ms)?;
+            return Ok(true);
+        }
+        personal::Op::Delete(target) if personal::may_touch(db, target, &m.section, &entity, &m.cite, m.at_ms)? => {
+            personal::end(db, target, m.at_ms, &m.cite)?;
+            return Ok(true);
+        }
+        _ => {}
+    }
+    if own_store && said_by_caller(db, names.subject, &m.cite, claim)? {
+        return Ok(false);
+    }
     let done = db.exec(
         "INSERT OR IGNORE INTO smr_fact(subject, section, claim, kind, entity, attributed_to, attribute, valid_from_ms, source, span, extractor, confidence, claim_value, claim_unit, value_hash, status, recorded_ms) \
          VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'proposed', ?)",
@@ -1067,7 +1315,7 @@ fn write_fact(db: &mut dyn Db, names: &Names, book: &Book, ask: &Ask, v: &Value,
             from.into(),
             m.cite.as_str().into(),
             cut(quote, 240).as_str().into(),
-            EXTRACTOR.into(),
+            if m.assistant { personal::ASSISTANT_EXTRACTOR } else { EXTRACTOR }.into(),
             confidence.into(),
             value.as_str().into(),
             unit.as_str().into(),
@@ -1075,8 +1323,19 @@ fn write_fact(db: &mut dyn Db, names: &Names, book: &Book, ask: &Ask, v: &Value,
             now_ms.into(),
         ],
     )?;
+    if done > 0
+        && let personal::Op::Update(target) = op
+        && personal::may_touch(db, target, &m.section, &entity, &m.cite, from)?
+    {
+        personal::end(db, target, from, &m.cite)?;
+    }
     // Fact-augmented key expansion (LongMemEval, Wu et al. 2025): the fact is also searched with its note, so a question worded like the fact
     // ("acquired a necklace") finds the message that said it in other words. The note's body is not changed; a failure here costs nothing.
+    if done > 0 && own_store {
+        let id = rows(db, "SELECT id FROM smr_fact WHERE subject = ? AND source = ? AND value_hash = ?", &[names.subject.into(), m.cite.as_str().into(), hash.as_str().into()])?.first().map_or(0, |r| n(r, 0));
+        let said = v.get("names").map(|a| a.arr().to_vec()).unwrap_or_default();
+        super::names::link(db, names.subject, id, claim, said.iter().filter_map(Value::str))?;
+    }
     if done > 0
         && let Some(note) = m.cite.strip_prefix("note:")
     {
@@ -1086,7 +1345,8 @@ fn write_fact(db: &mut dyn Db, names: &Names, book: &Book, ask: &Ask, v: &Value,
 }
 
 fn write_take(db: &mut dyn Db, names: &Names, book: &mut Book, ask: &Ask, v: &Value, now_ms: i64) -> Result<bool> {
-    let Some(m) = msg_of(ask, v) else { return Ok(false) };
+    // An assistant holds no takes.
+    let Some(m) = msg_of(ask, v).filter(|m| !m.assistant) else { return Ok(false) };
     let claim = v.text("claim").trim();
     let quote = v.text("quote");
     if claim.is_empty() || claim.chars().count() > 240 || !contains_words(&m.text, quote) {
@@ -1111,7 +1371,17 @@ fn write_take(db: &mut dyn Db, names: &Names, book: &mut Book, ask: &Ask, v: &Va
         }
     }
     // The subject is who a take is often about, never who holds it here (the first extraction rule: holder is not subject).
-    if holder.is_empty() || holder == names.subject {
+    let own_store = own::is_self(names.subject);
+    if holder.is_empty() && own_store && m.sender.is_empty() && matches!(squash(holder_text).as_str(), "i" | "me" | "sender") {
+        holder = names.subject.to_string();
+    }
+    // In a person's own store their own opinion is a take too.
+    if holder.is_empty() || (holder == names.subject && !own_store) {
+        return Ok(false);
+    }
+    let hint = if own_store { hint_of(db, names.subject, m)? } else { super::hints::Hint::default() };
+    let lens = hint.lenses.iter().find(|l| squash(l) == squash(v.text("lens"))).cloned().unwrap_or_default();
+    if hint.only && lens.is_empty() {
         return Ok(false);
     }
     let entity = entity_of(book, names, v.text("about"));
@@ -1126,8 +1396,8 @@ fn write_take(db: &mut dyn Db, names: &Names, book: &mut Book, ask: &Ask, v: &Va
         return Ok(false);
     }
     let done = db.exec(
-        "INSERT OR IGNORE INTO smr_take(subject, section, claim, kind, holder, entity, reported_by, weight, since_ms, source, span, extractor, value_hash, status, recorded_ms) \
-         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'proposed', ?)",
+        "INSERT OR IGNORE INTO smr_take(subject, section, claim, kind, holder, entity, reported_by, weight, since_ms, source, span, extractor, value_hash, status, recorded_ms, lens) \
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'proposed', ?, ?)",
         &[
             names.subject.into(),
             m.section.as_str().into(),
@@ -1143,6 +1413,7 @@ fn write_take(db: &mut dyn Db, names: &Names, book: &mut Book, ask: &Ask, v: &Va
             EXTRACTOR.into(),
             hash.as_str().into(),
             now_ms.into(),
+            lens.as_str().into(),
         ],
     )?;
     let _ = alias::norm("");

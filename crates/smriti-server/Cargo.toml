@@ -17,7 +17,7 @@ path = "src/main.rs"
 [dependencies]
 smriti-mcp = { path = "../smriti-mcp" }
 smriti-memory = { path = "../memory", default-features = false, features = ["notes", "native"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.40", features = ["bundled"] }
 serde_json = "1"
 sha2 = "0.10"
 getrandom = "0.3"

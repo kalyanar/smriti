@@ -188,11 +188,10 @@ impl Pool {
                         }
                     }
                 }
-            } else if !t.is_empty() {
-                if let Some(r) = cur.take() {
+            } else if !t.is_empty()
+                && let Some(r) = cur.take() {
                     self.runs.push(r);
                 }
-            }
         }
         if let Some(r) = cur.take() {
             self.runs.push(r);

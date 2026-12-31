@@ -1,7 +1,7 @@
 //! The person's model settings, one per role (docs/SPEC-DEPLOY.md 4): any OpenAI-compatible endpoint, or Ollama
 //! (`url = ollama` means its local OpenAI-compatible address). Unset means the role is off.
 use smriti_memory::{Embedder, Kind, MemoryError};
-use smriti_mcp::Chat;
+use smriti_mcp::{Chat, Rerank};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -18,6 +18,10 @@ pub struct Role {
     agent: ureq::Agent,
     /// Request fields this endpoint has refused (`NO_*` bits), learned from a 400 that named them and shared by clones of the role.
     omit: Arc<AtomicU8>,
+    /// Texts per embeddings request (SMRITI_EMBED_BATCH, 1 to 100, default 32).
+    pub batch: usize,
+    /// Ask the endpoint itself for vectors of this width (`dimensions`, SMRITI_EMBED_API_DIMS=1 with SMRITI_EMBED_DIMS) instead of only cutting them here.
+    pub api_dims: Option<usize>,
 }
 
 impl Role {
@@ -25,7 +29,19 @@ impl Role {
     pub fn from_env(role: &str) -> Option<Role> {
         let get = |s: &str| std::env::var(format!("SMRITI_{role}_{s}")).ok().filter(|v| !v.trim().is_empty());
         let url = get("URL")?;
-        let url = if url == "ollama" { "http://127.0.0.1:11434/v1".to_string() } else { url.trim_end_matches('/').to_string() };
+        // `ollama`: a local Ollama. `workers-ai`: Cloudflare Workers AI's OpenAI-compatible endpoint for the account in
+        // SMRITI_<ROLE>_ACCOUNT (or CLOUDFLARE_ACCOUNT_ID); the key is a Cloudflare API token with Workers AI access.
+        let url = match url.as_str() {
+            "ollama" => "http://127.0.0.1:11434/v1".to_string(),
+            "workers-ai" => match get("ACCOUNT").or_else(|| std::env::var("CLOUDFLARE_ACCOUNT_ID").ok().filter(|v| !v.trim().is_empty())) {
+                Some(a) => format!("https://api.cloudflare.com/client/v4/accounts/{}/ai/v1", a.trim()),
+                None => {
+                    eprintln!("smriti: SMRITI_{role}_URL=workers-ai needs SMRITI_{role}_ACCOUNT or CLOUDFLARE_ACCOUNT_ID; the {role} role stays off");
+                    return None;
+                }
+            },
+            _ => url.trim_end_matches('/').to_string(),
+        };
         let model = get("MODEL").unwrap_or_else(|| {
             eprintln!("smriti: SMRITI_{role}_URL is set but SMRITI_{role}_MODEL is not; the {role} role stays off");
             String::new()
@@ -34,7 +50,8 @@ impl Role {
             return None;
         }
         let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(60))).http_status_as_error(false).build().into();
-        Some(Role { url, key: get("KEY"), model, agent, omit: Arc::new(AtomicU8::new(0)) })
+        let batch = std::env::var("SMRITI_EMBED_BATCH").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(32, |n| n.clamp(1, 100));
+        Some(Role { url, key: get("KEY"), model, agent, omit: Arc::new(AtomicU8::new(0)), batch, api_dims: None })
     }
 
     /// The brain's role, `SMRITI_BRAIN_URL` / `_MODEL` / `_KEY` (SMRITI_BRAIN itself is only the on/off switch): what is not set is the chat
@@ -76,23 +93,39 @@ impl Role {
         Ok(v)
     }
 
+    fn embed_body(&self, input: Value) -> Value {
+        let mut b = json!({"model":self.model,"input":input});
+        if let Some(d) = self.api_dims { b["dimensions"] = d.into() }
+        b
+    }
+
     /// One embedding, `/embeddings`.
     pub fn embed_one(&self, text: &str) -> Result<Vec<f32>, MemoryError> {
-        let r = self.post("/embeddings", &json!({"model":self.model,"input":text}))?;
+        let r = self.post("/embeddings", &self.embed_body(json!(text)))?;
         let arr = r["data"][0]["embedding"].as_array().ok_or_else(|| MemoryError("the embedding reply has no vector".into()))?;
         Ok(arr.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect())
     }
 
-    /// Many embeddings in one request (`input` is a list), in the order of `texts`.
+    /// Many embeddings, `batch` texts to a request (`input` is a list), in the order of `texts`. Logs the calls saved against one
+    /// request per text.
     pub fn embed_many(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, MemoryError> {
-        let r = self.post("/embeddings", &json!({"model":self.model,"input":texts}))?;
-        let data = r["data"].as_array().ok_or_else(|| MemoryError("the embedding reply has no vectors".into()))?;
-        let mut rows: Vec<(usize, Vec<f32>)> = data.iter().enumerate().filter_map(|(i, d)| Some((d["index"].as_u64().map_or(i, |x| x as usize), d["embedding"].as_array()?.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect()))).collect();
-        rows.sort_by_key(|(i, _)| *i);
-        if rows.len() != texts.len() {
-            return Err(MemoryError("the embedding reply has the wrong number of vectors".into()));
+        let mut all = Vec::with_capacity(texts.len());
+        let mut calls = 0;
+        for chunk in texts.chunks(self.batch.max(1)) {
+            calls += 1;
+            let r = self.post("/embeddings", &self.embed_body(json!(chunk)))?;
+            let data = r["data"].as_array().ok_or_else(|| MemoryError("the embedding reply has no vectors".into()))?;
+            let mut rows: Vec<(usize, Vec<f32>)> = data.iter().enumerate().filter_map(|(i, d)| Some((d["index"].as_u64().map_or(i, |x| x as usize), d["embedding"].as_array()?.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect()))).collect();
+            rows.sort_by_key(|(i, _)| *i);
+            if rows.len() != chunk.len() {
+                return Err(MemoryError("the embedding reply has the wrong number of vectors".into()));
+            }
+            all.extend(rows.into_iter().map(|(_, v)| v));
         }
-        Ok(rows.into_iter().map(|(_, v)| v).collect())
+        if texts.len() > 1 {
+            eprintln!("smriti: embed batch texts={} requests={calls} saved_calls={} batch_size={}", texts.len(), texts.len() - calls, self.batch);
+        }
+        Ok(all)
     }
 
     /// One chat completion, `/chat/completions`: the reply text.
@@ -105,14 +138,17 @@ impl Role {
         let r = loop {
             let omit = self.omit.load(Ordering::Relaxed);
             let mut body = json!({"model":self.model,"messages":messages,"stream":false});
-            if omit & NO_TEMPERATURE == 0 {
-                body["temperature"] = json!(0);
-            }
             if omit & NO_JSON_MODE == 0 {
                 body["response_format"] = json!({"type":"json_object"});
             }
             if let (Some(b), Some(extra)) = (body.as_object_mut(), smriti_mcp::chat_extras(&self.model).as_object()) {
                 b.extend(extra.clone());
+            }
+            // Temperature is set only where chat_extras sets it (open-weight families); a provider that refuses it has it taken out.
+            if omit & NO_TEMPERATURE != 0
+                && let Some(b) = body.as_object_mut()
+            {
+                b.remove("temperature");
             }
             let (status, v) = self.post_raw("/chat/completions", &body)?;
             if status == 400 {
@@ -136,7 +172,7 @@ impl Role {
             break v;
         };
         if let Some(u) = r.get("usage") {
-            eprintln!("smriti: chat {} tokens in {} out {} (reasoning {})", self.model, u["prompt_tokens"], u["completion_tokens"], u["completion_tokens_details"]["reasoning_tokens"]);
+            eprintln!("smriti: chat {} tokens in {} (cached {}) out {} (reasoning {})", self.model, u["prompt_tokens"], u["prompt_tokens_details"]["cached_tokens"], u["completion_tokens"], u["completion_tokens_details"]["reasoning_tokens"]);
         }
         r["choices"][0]["message"]["content"].as_str().map(str::to_string).ok_or_else(|| MemoryError("the chat reply has no text".into()))
     }
@@ -146,33 +182,32 @@ impl Role {
 pub struct HttpEmbed {
     pub role: Role,
     pub cache: Cache,
+    /// The stored vector width, part of the cache key (a query embedded for another width is never reused).
+    pub dim: usize,
     /// Milliseconds spent in model calls during this request.
     pub ms: f64,
 }
-pub type Cache = std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<(String, Vec<f32>)>>>;
-const CACHE_MAX: usize = 256;
+/// The query-embedding LRU (SMRITI_QUERY_CACHE entries, default 256, 0 = off), shared by every request of this process.
+pub type Cache = std::sync::Arc<std::sync::Mutex<smriti_mcp::cheap::QueryCache>>;
 impl Embedder for HttpEmbed {
     fn model(&self) -> &str {
         &self.role.model
     }
     fn embed(&mut self, text: &str, kind: Kind) -> Result<Vec<f32>, MemoryError> {
         // Only questions are cached: a note is embedded once, a question may be asked again.
-        let key = format!("{}\u{1}{text}", self.role.model);
+        let key = smriti_mcp::cheap::QueryCache::key(&self.role.model, self.dim, text);
         if kind == Kind::Query
-            && let Some((_, v)) = self.cache.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|(k, _)| *k == key)
+            && let Some(v) = self.cache.lock().unwrap_or_else(|p| p.into_inner()).get(&key)
         {
-            return Ok(v.clone());
+            eprintln!("smriti: query embedding cache hit saved_calls=1 saved_chars={}", text.chars().count());
+            return Ok(v);
         }
         let t = std::time::Instant::now();
         let v = self.role.embed_one(text);
         self.ms += t.elapsed().as_secs_f64() * 1000.0;
         let v = v?;
         if kind == Kind::Query {
-            let mut c = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-            if c.len() >= CACHE_MAX {
-                c.pop_front();
-            }
-            c.push_back((key, v.clone()));
+            self.cache.lock().unwrap_or_else(|p| p.into_inner()).put(key, v.clone());
         }
         Ok(v)
     }
@@ -201,8 +236,154 @@ impl Chat for HttpChat {
     }
 }
 
+/// The reranker (`SMRITI_RERANK`): a cross-encoder taking Workers AI's `{query, contexts}` request.
+#[derive(Clone)]
+pub struct Reranker {
+    pub url: String,
+    key: Option<String>,
+    agent: ureq::Agent,
+}
+impl Reranker {
+    /// `SMRITI_RERANK`: `workers-ai` (the account in SMRITI_RERANK_ACCOUNT or CLOUDFLARE_ACCOUNT_ID, the model in
+    /// SMRITI_RERANK_MODEL) or the whole URL of an endpoint of the same shape; unset or `off`: none. The key is SMRITI_RERANK_KEY.
+    pub fn from_env() -> Option<Reranker> {
+        let get = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let url = get("SMRITI_RERANK").filter(|v| v != "off")?;
+        let url = if url == "workers-ai" {
+            let Some(account) = get("SMRITI_RERANK_ACCOUNT").or_else(|| get("CLOUDFLARE_ACCOUNT_ID")) else {
+                eprintln!("smriti: SMRITI_RERANK=workers-ai needs SMRITI_RERANK_ACCOUNT or CLOUDFLARE_ACCOUNT_ID; no reranking");
+                return None;
+            };
+            let model = get("SMRITI_RERANK_MODEL").unwrap_or_else(|| "@cf/baai/bge-reranker-base".into());
+            format!("https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/{model}")
+        } else {
+            url
+        };
+        Some(Reranker::new(url, get("SMRITI_RERANK_KEY"), Duration::from_secs(5)))
+    }
+    fn new(url: String, key: Option<String>, wait: Duration) -> Reranker {
+        Reranker { url, key, agent: ureq::Agent::config_builder().timeout_global(Some(wait)).build().into() }
+    }
+}
+impl Rerank for Reranker {
+    fn rerank(&mut self, question: &str, texts: &[&str]) -> Result<Vec<f32>, MemoryError> {
+        let mut req = self.agent.post(&self.url);
+        if let Some(k) = &self.key {
+            req = req.header("authorization", &format!("Bearer {k}"));
+        }
+        let contexts: Vec<Value> = texts.iter().map(|t| json!({"text":t})).collect();
+        let mut resp = req.send_json(json!({"query":question,"contexts":contexts})).map_err(|e| MemoryError(format!("rerank call failed: {e}")))?;
+        let body: Value = resp.body_mut().read_json().map_err(|e| MemoryError(format!("rerank reply unreadable: {e}")))?;
+        scores(&body, texts.len())
+    }
+}
+
+/// `{response: [{id, score}]}` (inside `result` over REST), as one score per text in the order sent.
+fn scores(body: &Value, n: usize) -> Result<Vec<f32>, MemoryError> {
+    let list = body["result"]["response"].as_array().or_else(|| body["response"].as_array()).ok_or_else(|| MemoryError("the rerank reply has no scores".into()))?;
+    let mut out = vec![None; n];
+    for r in list {
+        if let (Some(i), Some(s)) = (r["id"].as_u64(), r["score"].as_f64())
+            && let Some(slot) = out.get_mut(i as usize)
+        {
+            *slot = Some(s as f32);
+        }
+    }
+    out.into_iter().collect::<Option<Vec<f32>>>().ok_or_else(|| MemoryError("the rerank reply does not score every text".into()))
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    /// A one-thread fake `/embeddings` endpoint on a free loopback port: answers a vector per input text, records each request body.
+    fn fake(bodies: Arc<Mutex<Vec<Value>>>) -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let mut buf = vec![0u8; 65536];
+                let mut n = s.read(&mut buf).unwrap_or(0);
+                let head_end = |b: &[u8]| b.windows(4).position(|w| w == b"\r\n\r\n");
+                while head_end(&buf[..n]).is_none() { n += s.read(&mut buf[n..]).unwrap_or(0) }
+                let h = head_end(&buf[..n]).unwrap() + 4;
+                let len: usize = String::from_utf8_lossy(&buf[..h]).lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok())).unwrap_or(0);
+                while n < h + len { n += s.read(&mut buf[n..]).unwrap_or(0) }
+                let body: Value = serde_json::from_slice(&buf[h..h + len]).unwrap();
+                let count = body["input"].as_array().map_or(1, Vec::len);
+                let data: Vec<Value> = (0..count).map(|i| json!({"index":i,"embedding":[1.0,0.5,0.25,0.125]})).collect();
+                bodies.lock().unwrap().push(body);
+                let out = json!({"data":data}).to_string();
+                let _ = write!(s, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{out}", out.len());
+            }
+        });
+        url
+    }
+    fn role(url: String, batch: usize, api_dims: Option<usize>) -> Role {
+        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(5))).build().into();
+        Role { url, key: None, model: "toy".into(), agent, omit: Arc::new(AtomicU8::new(0)), batch, api_dims }
+    }
+
+    #[test]
+    fn rerank_scores_come_back_in_the_order_sent_and_a_dead_or_partial_reply_is_an_error() {
+        let ok = json!({"result":{"response":[{"id":1,"score":0.9},{"id":0,"score":0.1}]}});
+        assert_eq!(scores(&ok, 2).unwrap(), [0.1, 0.9]);
+        assert!(scores(&ok, 3).is_err() && scores(&json!({"success":false}), 1).is_err());
+        // Nothing answers: the call gives up after the wait, so a read is never held up by it.
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut r = Reranker::new(format!("http://{}", dead.local_addr().unwrap()), None, Duration::from_millis(200));
+        let t = std::time::Instant::now();
+        assert!(r.rerank("q", &["a"]).is_err() && t.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn a_chat_request_has_sampling_settings_only_for_open_weight_models() {
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let mut r = role(fake(bodies.clone()), 1, None);
+        for model in ["claude-haiku-5-5", "a-model-not-in-any-list", "gemma-4-26b"] {
+            r.model = model.into();
+            let _ = r.chat(json!([{"role":"user","content":"hello"}])); // the fake has no chat reply: only the request matters
+        }
+        let b = bodies.lock().unwrap();
+        assert!(b.iter().take(2).all(|x| ["temperature", "top_p", "top_k"].iter().all(|k| x.get(k).is_none())), "{b:?}");
+        assert_eq!(b[2]["temperature"], 0, "{b:?}");
+    }
+
+    #[test]
+    fn embeddings_go_out_in_batches_of_the_configured_size() {
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let r = role(fake(bodies.clone()), 4, Some(512));
+        let texts: Vec<String> = (0..10).map(|i| format!("note {i}")).collect();
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        assert_eq!(r.embed_many(&refs).unwrap().len(), 10);
+        let b = bodies.lock().unwrap();
+        assert_eq!(b.iter().map(|x| x["input"].as_array().unwrap().len()).collect::<Vec<_>>(), [4, 4, 2], "10 texts, 3 requests");
+        assert!(b.iter().all(|x| x["dimensions"] == 512), "the endpoint is asked for the width");
+    }
+
+    #[test]
+    fn a_repeated_question_costs_no_second_call_and_width_is_part_of_the_key() {
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let cache: Cache = Arc::new(Mutex::new(smriti_mcp::cheap::QueryCache::new(8)));
+        let url = fake(bodies.clone());
+        let mut e = HttpEmbed { role: role(url.clone(), 32, None), cache: cache.clone(), dim: 4, ms: 0.0 };
+        e.embed("What is  my passport number?", Kind::Query).unwrap();
+        e.embed(" what is my passport number? ", Kind::Query).unwrap();
+        assert_eq!(bodies.lock().unwrap().len(), 1, "the second, differently spaced and cased, was served from the cache");
+        let mut other = HttpEmbed { role: role(url.clone(), 32, None), cache: cache.clone(), dim: 2, ms: 0.0 };
+        other.embed("what is my passport number?", Kind::Query).unwrap();
+        assert_eq!(bodies.lock().unwrap().len(), 2, "another width is another key");
+        e.embed("a note body", Kind::Document).unwrap();
+        e.embed("a note body", Kind::Document).unwrap();
+        assert_eq!(bodies.lock().unwrap().len(), 4, "documents are never cached");
+        assert_eq!(cache.lock().unwrap().hits, 1);
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -239,7 +420,7 @@ mod tests {
     }
     fn role(url: String) -> Role {
         let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(10))).http_status_as_error(false).build().into();
-        Role { url, key: None, model: "m".into(), agent, omit: Arc::new(AtomicU8::new(0)) }
+        Role { url, key: None, model: "gemma-4-26b".into(), agent, omit: Arc::new(AtomicU8::new(0)), batch: 32, api_dims: None }
     }
 
     #[test]

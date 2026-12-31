@@ -463,7 +463,8 @@ fn triage(db: &mut dyn Db, names: &Names, batch: &[events::Stored], now_ms: i64)
     let s = names.subject;
     let mut book = Book::load(db, s)?;
     let mut n = 0;
-    for e in batch.iter().filter(|e| e.channel == Channel::Chat) {
+    // A self-store's cycle reads the owner's events only: a note of another subject derives nothing under the owner.
+    for e in batch.iter().filter(|e| e.channel == Channel::Chat && (!super::own::is_self(s) || e.subject == s)) {
         let text = e.quote.as_str();
         let sender = sender_of(e).map(|p| format!("person:{p}"));
         let mut found: Vec<String> = Vec::new();
@@ -472,11 +473,10 @@ fn triage(db: &mut dyn Db, names: &Names, batch: &[events::Stored], now_ms: i64)
         }
         // A short form seen in the text ("Karthi" for Karthik): learned, never certain.
         for w in text.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().next().is_some_and(char::is_uppercase)) {
-            if let Some(target) = book.nickname_of(w).filter(|t| t.starts_with("person:")) {
-                if alias::add(db, &alias::New { subject: s, text: w, target: &target, source: alias::FROM_DATA, status: "proposed", now_ms })? {
+            if let Some(target) = book.nickname_of(w).filter(|t| t.starts_with("person:"))
+                && alias::add(db, &alias::New { subject: s, text: w, target: &target, source: alias::FROM_DATA, status: "proposed", now_ms })? {
                     book.insert(&alias::norm(w), &target, "proposed");
                 }
-            }
         }
         for (target, _) in book.find(text) {
             if sender.as_deref() != Some(target.as_str()) {
@@ -592,6 +592,7 @@ fn entities_step(db: &mut dyn Db, names: &Names, now_ms: i64) -> Result<Option<i
     let mut last_eid = 0;
     // What people name in their messages, for an extension that proposes from it.
     let mut found_all: Vec<crate::domain::Mention> = Vec::new();
+    #[allow(clippy::type_complexity)]
     let mut touch = |slug_of: &mut dyn FnMut(&str) -> Option<(String, String, String)>, target: &str, sent: bool, at: i64, r: &str, section: &str| {
         let Some((slug, kind, title)) = slug_of(target) else { return };
         let a = agg.entry(slug).or_default();
@@ -872,7 +873,7 @@ fn timeline(db: &mut dyn Db, names: &Names, e: &Ent, recent: &[events::Stored], 
     let allowed: Vec<&str> = e.section.split(',').filter(|p| !p.is_empty()).collect();
     let node = e.target.strip_prefix("person:").unwrap_or("");
     let belongs = |ev: &events::Stored| -> bool {
-        if ev.channel != Channel::Chat || ev.section.split(',').any(|p| !allowed.contains(&p)) {
+        if ev.channel != Channel::Chat || (super::own::is_self(names.subject) && ev.subject != names.subject) || ev.section.split(',').any(|p| !allowed.contains(&p)) {
             return false;
         }
         match e.kind.as_str() {

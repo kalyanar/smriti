@@ -27,7 +27,7 @@ brain = ["wa"]
 [dependencies]
 # sqrt, lgamma and exp without std: vector normalisation.
 libm = "0.2"
-rusqlite = { version = "0.32", features = ["bundled"], optional = true }
+rusqlite = { version = "0.40", features = ["bundled"], optional = true }
 sha2 = { version = "0.10", default-features = false, optional = true }
 # The one-time registry for the extension hook (no unsafe, no_std).
 once_cell = { version = "1", default-features = false, features = ["race", "alloc"] }

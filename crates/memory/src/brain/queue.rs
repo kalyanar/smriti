@@ -70,7 +70,7 @@ pub fn waiting(db: &mut dyn Db, names: &Names, limit: i64) -> Result<Vec<Waiting
         out.extend(crate::domain::get().waiting(db, names, left(&out))?);
     }
     if left(&out) > 0 {
-        let r = rows(db, "SELECT id, claim, attributed_to, recorded_ms FROM smr_fact WHERE subject = ? AND status = 'proposed' ORDER BY id LIMIT ?", &[s.into(), left(&out).into()])?;
+        let r = rows(db, "SELECT id, claim, attributed_to, recorded_ms FROM smr_fact WHERE subject = ? AND status = 'proposed' AND extractor != 'brain-model@1/assistant' ORDER BY id LIMIT ?", &[s.into(), left(&out).into()])?;
         for x in &r {
             let who = name_of(names, &t(x, 2));
             let by = if who.is_empty() { "Someone".to_string() } else { who };
@@ -92,7 +92,7 @@ pub fn counts(db: &mut dyn Db, s: &str) -> Result<(i64, i64, i64)> {
     let one = |db: &mut dyn Db, sql: &str| -> Result<i64> { Ok(rows(db, sql, &[s.into()])?.first().map_or(0, |r| n(r, 0))) };
     Ok((
         one(db, "SELECT COUNT(*) FROM smr_contradiction WHERE subject = ?1 AND status = 'open'")?,
-        one(db, "SELECT COUNT(*) FROM smr_fact WHERE subject = ?1 AND status = 'proposed'")?,
+        one(db, "SELECT COUNT(*) FROM smr_fact WHERE subject = ?1 AND status = 'proposed' AND extractor != 'brain-model@1/assistant'")?,
         one(db, "SELECT COUNT(*) FROM smr_take WHERE subject = ?1 AND status = 'proposed'")?,
     ))
 }

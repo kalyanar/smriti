@@ -17,6 +17,7 @@ pub mod ask;
 pub mod census;
 pub mod consolidate;
 pub mod contra;
+pub mod dates;
 pub mod derive;
 pub mod own;
 pub mod queue;
@@ -24,14 +25,19 @@ pub mod translit;
 pub mod typed;
 pub mod xlit;
 pub mod enrich;
+pub mod factread;
+pub mod hints;
+pub mod names;
+pub mod forget;
 pub mod page;
+pub mod personal;
 pub mod phases;
 pub mod profile;
 pub mod verify;
 pub mod withdraw;
 
 /// The derived tables, created idempotently. Every name here is in [`census::TABLES`] (a test pins it).
-pub const SCHEMA: [&str; 28] = [
+pub const SCHEMA: [&str; 32] = [
     // type, title, compiled_truth, timeline, content_hash. `section` is the page's own
     // (a claim carries its record's); `status` is `proposed` until the owner confirms what it says.
     "CREATE TABLE IF NOT EXISTS smr_page(slug TEXT PRIMARY KEY, subject TEXT NOT NULL, section TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, compiled TEXT NOT NULL DEFAULT '', timeline TEXT NOT NULL DEFAULT '', rev INTEGER NOT NULL DEFAULT 0, source_hash TEXT NOT NULL DEFAULT '', stale INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'proposed', built_ms INTEGER NOT NULL DEFAULT 0, extractor TEXT NOT NULL DEFAULT '', recorded_ms INTEGER NOT NULL) WITHOUT ROWID",
@@ -62,13 +68,19 @@ pub const SCHEMA: [&str; 28] = [
     // `attributed_to` is always the sender of the source row. `attribute` is the closed-list name a typed contradiction
     // compares (`session_day`, `class_teacher`, ...); `claim_value` and `claim_unit` are a number the source states, shown as
     // reported and never computed on.
-    "CREATE TABLE IF NOT EXISTS smr_fact(id INTEGER PRIMARY KEY, subject TEXT NOT NULL, section TEXT NOT NULL, claim TEXT NOT NULL, kind TEXT NOT NULL, entity TEXT NOT NULL, attributed_to TEXT NOT NULL, attribute TEXT NOT NULL DEFAULT '', valid_from_ms INTEGER NOT NULL, valid_until_ms INTEGER, source TEXT NOT NULL, span TEXT NOT NULL, extractor TEXT NOT NULL, confidence INTEGER NOT NULL DEFAULT 0, claim_value TEXT NOT NULL DEFAULT '', claim_unit TEXT NOT NULL DEFAULT '', value_hash TEXT NOT NULL, status TEXT NOT NULL, decided_by TEXT NOT NULL DEFAULT '', recorded_ms INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS smr_fact(id INTEGER PRIMARY KEY, subject TEXT NOT NULL, section TEXT NOT NULL, claim TEXT NOT NULL, kind TEXT NOT NULL, entity TEXT NOT NULL, attributed_to TEXT NOT NULL, attribute TEXT NOT NULL DEFAULT '', valid_from_ms INTEGER NOT NULL, valid_until_ms INTEGER, source TEXT NOT NULL, span TEXT NOT NULL, extractor TEXT NOT NULL, confidence INTEGER NOT NULL DEFAULT 0, claim_value TEXT NOT NULL DEFAULT '', claim_unit TEXT NOT NULL DEFAULT '', value_hash TEXT NOT NULL, status TEXT NOT NULL, decided_by TEXT NOT NULL DEFAULT '', recorded_ms INTEGER NOT NULL, ended_by TEXT NOT NULL DEFAULT '', vec INTEGER NOT NULL DEFAULT 0)",
+    // One vector per fact, packed like the notes': `SEGMENT` facts a row, a tag byte per slot (0: empty).
+    "CREATE TABLE IF NOT EXISTS smr_lens(subject TEXT NOT NULL, scope TEXT NOT NULL, lenses TEXT NOT NULL, instruction TEXT NOT NULL DEFAULT '', only_these INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(subject, scope)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS smr_fact_vec(subject TEXT NOT NULL, seg INTEGER NOT NULL, dim INTEGER NOT NULL, tags BLOB NOT NULL, vecs BLOB NOT NULL, PRIMARY KEY(subject, seg)) WITHOUT ROWID",
+    // The people, places and titles a fact's claim names (`names`): one row per folded name and fact.
+    "CREATE TABLE IF NOT EXISTS smr_fact_name(subject TEXT NOT NULL, norm TEXT NOT NULL, fact INTEGER NOT NULL, PRIMARY KEY(subject, norm, fact)) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS smr_fact_name_fact ON smr_fact_name(subject, fact)",
     "CREATE UNIQUE INDEX IF NOT EXISTS smr_fact_once ON smr_fact(subject, source, value_hash)",
     "CREATE INDEX IF NOT EXISTS smr_fact_entity ON smr_fact(subject, entity, valid_from_ms)",
     // a cold attributed judgment. `holder` is who believes it (a person node), `entity` what it
     // is about; `reported_by` the sender when the holder is another person (self-reported is not verified, weight capped).
     // `weight` is in steps of 5 (0.05) and is never shown as a number.
-    "CREATE TABLE IF NOT EXISTS smr_take(id INTEGER PRIMARY KEY, subject TEXT NOT NULL, section TEXT NOT NULL, claim TEXT NOT NULL, kind TEXT NOT NULL, holder TEXT NOT NULL, entity TEXT NOT NULL, reported_by TEXT NOT NULL DEFAULT '', weight INTEGER NOT NULL, since_ms INTEGER NOT NULL, until_ms INTEGER, superseded_by INTEGER, active INTEGER NOT NULL DEFAULT 1, source TEXT NOT NULL, span TEXT NOT NULL, extractor TEXT NOT NULL, value_hash TEXT NOT NULL, status TEXT NOT NULL, decided_by TEXT NOT NULL DEFAULT '', recorded_ms INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS smr_take(id INTEGER PRIMARY KEY, subject TEXT NOT NULL, section TEXT NOT NULL, claim TEXT NOT NULL, kind TEXT NOT NULL, holder TEXT NOT NULL, entity TEXT NOT NULL, reported_by TEXT NOT NULL DEFAULT '', weight INTEGER NOT NULL, since_ms INTEGER NOT NULL, until_ms INTEGER, superseded_by INTEGER, active INTEGER NOT NULL DEFAULT 1, source TEXT NOT NULL, span TEXT NOT NULL, extractor TEXT NOT NULL, value_hash TEXT NOT NULL, status TEXT NOT NULL, decided_by TEXT NOT NULL DEFAULT '', recorded_ms INTEGER NOT NULL, lens TEXT NOT NULL DEFAULT '')",
     "CREATE UNIQUE INDEX IF NOT EXISTS smr_take_once ON smr_take(subject, source, value_hash)",
     "CREATE INDEX IF NOT EXISTS smr_take_holder ON smr_take(subject, holder, entity)",
     // an open or resolved pair. `a` and `b` are refs (`fact:<id>`, `<kind>:<key>`); `pair_hash` makes a
@@ -99,6 +111,21 @@ pub const SCHEMA: [&str; 28] = [
 /// the extension migrates its own tables. A host that reads the brain's tables without calling [`create`] runs this once per
 /// store open, before any read.
 pub fn migrate(db: &mut dyn Db) -> Result<()> {
+    if !db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'smr_fact'", &[])?.is_empty() {
+        // `lens`: the category a take was asked for under.
+        if db.query("SELECT lens FROM smr_take LIMIT 0", &[]).is_err() {
+            db.exec("ALTER TABLE smr_take ADD COLUMN lens TEXT NOT NULL DEFAULT ''", &[])?;
+        }
+        // `ended_by`: the message that ended a fact's validity, so forgetting that message brings the fact back.
+        if db.query("SELECT ended_by FROM smr_fact LIMIT 0", &[]).is_err() {
+            db.exec("ALTER TABLE smr_fact ADD COLUMN ended_by TEXT NOT NULL DEFAULT ''", &[])?;
+        }
+        if db.query("SELECT vec FROM smr_fact LIMIT 0", &[]).is_err() {
+            db.exec("ALTER TABLE smr_fact ADD COLUMN vec INTEGER NOT NULL DEFAULT 0", &[])?;
+        }
+        db.exec("CREATE INDEX IF NOT EXISTS smr_fact_unvec ON smr_fact(id) WHERE vec = 0", &[])?;
+        db.exec("CREATE INDEX IF NOT EXISTS smr_fact_ended ON smr_fact(ended_by) WHERE ended_by != ''", &[])?;
+    }
     crate::domain::get().migrate(db)
 }
 

@@ -6,6 +6,8 @@ import { DurableObject } from "cloudflare:workers";
 import { OAuthAuthorizationServer, OAuthResourceServer, AuthorizationError, CimdFetchError } from "@cloudflare/workers-oauth-provider";
 import wasmModule from "./smriti.wasm";
 import { hooksOf, hookedRpc } from "./hooks.mjs";
+import { makeRelay } from "./webhook.mjs";
+import { readMemo } from "./memo.mjs";
 
 const SCOPES = ["smriti:read", "smriti:write", "smriti:admin"];
 const DAY_S = 86400;
@@ -24,37 +26,66 @@ const escape = (v) => String(v).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)}
 /// The embedding role: an OpenAI-compatible endpoint (SMRITI_EMBED_URL, SMRITI_EMBED_MODEL, secret SMRITI_EMBED_KEY), else
 /// a Workers AI binding (`AI`) with SMRITI_EMBED_MODEL, else off. Returns null when off or when the model fails, so a
 /// note is still stored and found by keyword.
-const queryCache = new Map(); // the last 256 query embeddings, by model and text (kept while the object is awake)
+/// Cost levers, all optional vars (defaults keep today's behaviour): SMRITI_EMBED_DIMS (16 to 1024, the vector width kept; changing it
+/// re-embeds every note), SMRITI_EMBED_BATCH (1 to 100 texts per embeddings request, default 32), SMRITI_QUERY_CACHE (recent query
+/// embeddings kept, default 256, 0 = off), SMRITI_EMBED_API_DIMS=1 (also ask an OpenAI-compatible endpoint for that width), and the read
+/// keys SMRITI_SEARCH_MODE, SMRITI_ANSWER_MODE, SMRITI_SNIPPET_CHARS, SMRITI_SEARCH_LIMIT, SMRITI_PROMPT_STABLE (passed to the wasm).
+const intVar = (v, lo, hi, dflt) => { const n = Number(v); return v !== undefined && v !== "" && Number.isInteger(n) && n >= lo && n <= hi ? n : dflt; };
+const dimsCap = (env) => intVar(env.SMRITI_EMBED_DIMS, 16, 1024, 1024);
+const batchSize = (env) => intVar(env.SMRITI_EMBED_BATCH, 1, 100, 32);
+const READ_KEYS = ["SMRITI_SEARCH_MODE", "SMRITI_ANSWER_MODE", "SMRITI_SNIPPET_CHARS", "SMRITI_SEARCH_LIMIT", "SMRITI_PROMPT_STABLE", "SMRITI_IMPORT_UNIT", "SMRITI_IMPORT_WINDOW", "SMRITI_IMPORT_OVERLAP", "SMRITI_IMPORT_GAP_MIN", "SMRITI_FUSION_KEYWORD", "SMRITI_FUSION_VECTOR", "SMRITI_FUSION_RRF_C", "SMRITI_KEYWORD_MODE", "SMRITI_KEYWORD_STOP", "SMRITI_READ", "SMRITI_FACT_BUDGET", "SMRITI_FACT_SHARE", "SMRITI_LIST_SHARE", "SMRITI_ALIKE_COSINE", "SMRITI_ALIKE_WORDS", "SMRITI_RERANK_TOP", "SMRITI_CONTEXT_ROUNDS", "SMRITI_CONTEXT_CHARS", "SMRITI_CONTEXT_BUDGET", "SMRITI_INDEX_UNIT", "SMRITI_TIME_QUERY", "SMRITI_DEDUPE", "SMRITI_SESSION_MAX", "SMRITI_READ_MODE"];
+const readVars = (env) => { const r = {}; for (const k of READ_KEYS) if (env[k] !== undefined && env[k] !== "") r[k] = String(env[k]); return Object.keys(r).length ? r : undefined; };
+/// An LRU of query embeddings (kept while the isolate is awake), keyed by the normalized query, the model and the stored width.
+const queryCache = new Map();
+const queryKey = (model, dims, text) => `${text.trim().split(/\s+/).join(" ").toLowerCase()}\u0001${model}\u0001${dims}`;
 async function embedText(env, text, isQuery = false) {
   const model = env.SMRITI_EMBED_MODEL;
   if (!model) return null;
-  const ck = `${model}\u0001${text}`;
-  if (isQuery && queryCache.has(ck)) return queryCache.get(ck);
+  const max = intVar(env.SMRITI_QUERY_CACHE, 0, 100000, 256);
+  const ck = queryKey(model, dimsCap(env), text);
+  if (isQuery && max > 0 && queryCache.has(ck)) {
+    const hit = queryCache.get(ck);
+    queryCache.delete(ck); queryCache.set(ck, hit); // most recently used last
+    console.log(`query embedding cache hit saved_calls=1 saved_chars=${text.length}`);
+    return hit;
+  }
   const got = await embedCall(env, model, text);
-  if (got && isQuery) {
-    if (queryCache.size >= 256) queryCache.delete(queryCache.keys().next().value);
+  if (got && isQuery && max > 0) {
+    queryCache.delete(ck);
+    while (queryCache.size >= max) queryCache.delete(queryCache.keys().next().value);
     queryCache.set(ck, got);
   }
   return got;
 }
-/// Many texts embedded in one request (an OpenAI-compatible `input` list, or the binding's `text` list): `{model, vectors}` in the
+/// Many texts embedded `SMRITI_EMBED_BATCH` to a request (an OpenAI-compatible `input` list, or the binding's `text` list): `{model, vectors}` in the
 /// order of `texts`, or null when the model fails or answers with the wrong number of vectors.
 async function embedMany(env, texts) {
   const model = env.SMRITI_EMBED_MODEL;
   if (!model || !texts.length) return null;
+  const per = batchSize(env);
   try {
-    let vectors;
-    if (env.SMRITI_EMBED_URL) {
-      const r = await fetch(`${env.SMRITI_EMBED_URL.replace(/\/$/, "")}/embeddings`, { method: "POST", signal: AbortSignal.timeout(30000),
-        headers: { "content-type": "application/json", ...(env.SMRITI_EMBED_KEY ? { authorization: `Bearer ${env.SMRITI_EMBED_KEY}` } : {}) },
-        body: JSON.stringify({ model, input: texts }) });
-      if (!r.ok) throw new Error(`embeddings ${r.status}`);
-      const data = (await r.json()).data ?? [];
-      vectors = [...data].sort((a, b) => (a.index ?? 0) - (b.index ?? 0)).map((d) => d.embedding);
-    } else if (env.AI) {
-      vectors = (await env.AI.run(model, { text: texts })).data;
-    } else return null;
-    return Array.isArray(vectors) && vectors.length === texts.length && vectors.every((v) => Array.isArray(v) && v.length) ? { model, vectors } : null;
+    const vectors = [];
+    let calls = 0;
+    for (let at = 0; at < texts.length; at += per) {
+      const part = texts.slice(at, at + per);
+      calls++;
+      let got;
+      if (env.SMRITI_EMBED_URL) {
+        const body = { model, input: part, ...(env.SMRITI_EMBED_API_DIMS === "1" && dimsCap(env) < 1024 ? { dimensions: dimsCap(env) } : {}) };
+        const r = await fetch(`${env.SMRITI_EMBED_URL.replace(/\/$/, "")}/embeddings`, { method: "POST", signal: AbortSignal.timeout(30000),
+          headers: { "content-type": "application/json", ...(env.SMRITI_EMBED_KEY ? { authorization: `Bearer ${env.SMRITI_EMBED_KEY}` } : {}) },
+          body: JSON.stringify(body) });
+        if (!r.ok) throw new Error(`embeddings ${r.status}`);
+        const data = (await r.json()).data ?? [];
+        got = [...data].sort((a, b) => (a.index ?? 0) - (b.index ?? 0)).map((d) => d.embedding);
+      } else if (env.AI) {
+        got = (await env.AI.run(model, { text: part })).data;
+      } else return null;
+      if (!Array.isArray(got) || got.length !== part.length || !got.every((v) => Array.isArray(v) && v.length)) return null;
+      vectors.push(...got);
+    }
+    if (texts.length > 1) console.log(`embed batch texts=${texts.length} requests=${calls} saved_calls=${texts.length - calls} batch_size=${per}`);
+    return { model, vectors };
   } catch (e) {
     console.log(`embed failed: ${e?.message || e}`);
     return null;
@@ -66,7 +97,7 @@ async function embedCall(env, model, text) {
     if (env.SMRITI_EMBED_URL) {
       const r = await fetch(`${env.SMRITI_EMBED_URL.replace(/\/$/, "")}/embeddings`, { method: "POST", signal: AbortSignal.timeout(15000),
         headers: { "content-type": "application/json", ...(env.SMRITI_EMBED_KEY ? { authorization: `Bearer ${env.SMRITI_EMBED_KEY}` } : {}) },
-        body: JSON.stringify({ model, input: text }) });
+        body: JSON.stringify({ model, input: text, ...(env.SMRITI_EMBED_API_DIMS === "1" && dimsCap(env) < 1024 ? { dimensions: dimsCap(env) } : {}) }) });
       if (!r.ok) throw new Error(`embeddings ${r.status}`);
       vector = (await r.json()).data?.[0]?.embedding;
     } else if (env.AI) {
@@ -77,6 +108,21 @@ async function embedCall(env, model, text) {
     console.log(`embed failed: ${e?.message || e}`);
     return null;
   }
+}
+// SMRITI_RERANK (on, or workers-ai): the best facts of a read are reordered by a cross-encoder on the AI binding; without the
+// binding, or when the call fails or is slow, they are read in the order selected.
+const reranks = (env) => Boolean(env.AI) && ["on", "workers-ai"].includes(String(env.SMRITI_RERANK || "").toLowerCase());
+async function rerankScores(env, query, texts) {
+  let timer;
+  try {
+    const late = new Promise((_, no) => { timer = setTimeout(() => no(new Error("timed out")), 5000); });
+    const r = await Promise.race([env.AI.run(env.SMRITI_RERANK_MODEL || "@cf/baai/bge-reranker-base", { query, contexts: texts.map((text) => ({ text })) }), late]);
+    const scored = (r?.response ?? []).filter((x) => texts[x.id] !== undefined && Number.isFinite(x.score)).map((x) => [texts[x.id], x.score]);
+    return scored.length ? scored : null;
+  } catch (e) {
+    console.log(`rerank failed: ${e?.message || e}`);
+    return null;
+  } finally { clearTimeout(timer); }
 }
 // A question may end "(Today is 2023/05/22 ...)": that aside names the day, it is not part of the search (mirrors answer::split_today in the wasm).
 function withoutToday(q) {
@@ -100,7 +146,7 @@ function textToEmbed(body) {
     return texts.length && texts.every((t) => t.trim()) ? { texts, query: false, answer: false } : null;
   }
   const t = name === "memory_search" ? a?.query : name === "memory_answer" ? a?.question : name === "memory_remember" || name === "memory_update" ? a?.text : null;
-  return typeof t === "string" && t.trim() ? { text: name === "memory_answer" ? withoutToday(t.slice(0, 8000)) : t.slice(0, 8000), question: t.slice(0, 8000), query: name === "memory_search" || name === "memory_answer", answer: name === "memory_answer" } : null;
+  return typeof t === "string" && t.trim() ? { text: name === "memory_answer" || name === "memory_search" ? withoutToday(t.slice(0, 8000)) : t.slice(0, 8000), question: t.slice(0, 8000), query: name === "memory_search" || name === "memory_answer", answer: name === "memory_answer" } : null;
 }
 
 /// The settings of a chat role. "chat" is SMRITI_CHAT_*. "brain" is SMRITI_BRAIN_URL / _MODEL / _KEY (the model that reads notes into
@@ -128,7 +174,7 @@ async function chatText(env, messages, maxTokens = 400, extras = {}, role = "cha
       const memo = `${url}\u0001${model}`;
       const dropped = (refusedFields.get(memo) ?? new Set());
       for (;;) {
-        const body = { model, messages, stream: false, temperature: 0, max_tokens: maxTokens, ...extras };
+        const body = { model, messages, stream: false, max_tokens: maxTokens, ...extras };
         for (const f of dropped) delete body[f];
         const r = await fetch(`${url.replace(/\/$/, "")}/chat/completions`, { method: "POST", signal: AbortSignal.timeout(60000),
           headers: { "content-type": "application/json", ...(key ? { authorization: `Bearer ${key}` } : {}) }, body: JSON.stringify(body) });
@@ -142,7 +188,7 @@ async function chatText(env, messages, maxTokens = 400, extras = {}, role = "cha
       }
     }
     if (env.AI) { // Workers AI answers `{response}` or, for newer models, an OpenAI-style `{choices}`
-      const opts = { messages, temperature: 0, max_tokens: maxTokens, ...extras }; // extras: the shared "no thinking" fields for this model
+      const opts = { messages, max_tokens: maxTokens, ...extras }; // extras: the shared fields for this model ("no thinking", temperature)
       let r;
       try { r = await env.AI.run(model, { ...opts, response_format: { type: "json_object" } }); } // JSON mode where the model has it
       catch (e) { console.log(`chat: json mode refused (${e?.message || e}); plain`); r = await env.AI.run(model, opts); }
@@ -163,8 +209,11 @@ class RollBack extends Error {}
 export class SmritiStore extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
+    this.memo = readMemo();
     this.instance = new WebAssembly.Instance(wasmModule, { env: this.imports() });
     this.exports = this.instance.exports;
+    // The delete notification (webhook.mjs): off unless SMRITI_DELETE_WEBHOOK_URL is set.
+    this.relay = makeRelay({ env, wasm: (o) => this.#wasm(o), waitUntil: (p) => ctx.waitUntil(p) });
   }
   put(bytes) {
     const ptr = this.exports.mem_alloc(bytes.length);
@@ -177,33 +226,44 @@ export class SmritiStore extends DurableObject {
     const cell = (c) => (c instanceof ArrayBuffer ? { x: [...new Uint8Array(c)].map((b) => b.toString(16).padStart(2, "0")).join("") } : c);
     return {
       h_sql(ptr, len) {
-        const request = JSON.parse(dec.decode(new Uint8Array(self.exports.memory.buffer, ptr, len)));
-        let reply;
-        try {
-          const cursor = self.ctx.storage.sql.exec(request.q, ...request.p.map(param));
-          reply = { rows: [...cursor.raw()].map((row) => row.map(cell)) };
-        } catch (e) {
-          reply = { err: String(e) };
-        }
-        return self.put(enc.encode(JSON.stringify(reply)));
+        const asked = dec.decode(new Uint8Array(self.exports.memory.buffer, ptr, len));
+        const request = JSON.parse(asked);
+        return self.put(self.memo.sql(asked, request.q, () => {
+          let reply, written = 0;
+          try {
+            const cursor = self.ctx.storage.sql.exec(request.q, ...request.p.map(param));
+            reply = { rows: [...cursor.raw()].map((row) => row.map(cell)) };
+            written = cursor.rowsWritten;
+          } catch (e) {
+            reply = { err: String(e) };
+          }
+          const value = enc.encode(JSON.stringify(reply));
+          return { value, size: value.length, written, failed: reply.err !== undefined };
+        }));
       },
       // One BLOB as raw bytes (the first column of the first row); -1: none or not a BLOB, -2: the store threw.
       h_sql_blob(ptr, len) {
-        const request = JSON.parse(dec.decode(new Uint8Array(self.exports.memory.buffer, ptr, len)));
-        try {
-          const rows = [...self.ctx.storage.sql.exec(request.q, ...request.p.map(param)).raw()];
-          const cell = rows.length ? rows[0][0] : null;
-          return cell instanceof ArrayBuffer ? self.put(new Uint8Array(cell)) : -1n;
-        } catch (e) {
-          console.log(`blob read failed: ${e}`);
-          return -2n;
-        }
+        const asked = dec.decode(new Uint8Array(self.exports.memory.buffer, ptr, len));
+        const request = JSON.parse(asked);
+        const blob = self.memo.sql(`blob ${asked}`, request.q, () => {
+          try {
+            const rows = [...self.ctx.storage.sql.exec(request.q, ...request.p.map(param)).raw()];
+            const cell = rows.length ? rows[0][0] : null;
+            const value = cell instanceof ArrayBuffer ? new Uint8Array(cell) : -1n;
+            return { value, size: value.length ?? 0 };
+          } catch (e) {
+            console.log(`blob read failed: ${e}`);
+            return { value: -2n, failed: true };
+          }
+        });
+        return typeof blob === "bigint" ? blob : self.put(blob);
       },
       h_tx() {
         try {
           self.ctx.storage.transactionSync(() => { if (self.exports.tx_body() !== 0) throw new RollBack(); });
           return 0;
         } catch (e) {
+          self.memo.clear(); // what was read inside is not what is stored
           if (e instanceof RollBack) return 1;
           throw e;
         }
@@ -215,13 +275,25 @@ export class SmritiStore extends DurableObject {
   /// One MCP message (or batch) for a caller with `scopes`. Returns the reply text, null for a notification, and, for
   /// an erase, destroys the object's whole storage afterwards.
   async rpc(scopes, body, principal = "unknown", client = "") {
+    this.relay.before(); // sends what an earlier failure left in the outbox, once its time has come
     const want = textToEmbed(body);
+    // A search or an answer may be run more than once (memo.mjs): storage is read once.
+    return want?.query ? this.memo.during(() => this.#rpc(scopes, body, principal, want)) : this.#rpc(scopes, body, principal, want);
+  }
+  async #rpc(scopes, body, principal, want) {
     const e0 = performance.now();
     const embed = want ? (want.texts ? await embedMany(this.env, want.texts) : await embedText(this.env, want.text, want.query)) : null;
     let embedMs = performance.now() - e0;
     const floor = Number(this.env.SMRITI_EMBED_FLOOR);
-    const common = { ...(this.env.SMRITI_BRAIN === "off" ? { brain: false } : {}), ...(embed ? { embed, dim: Math.min((embed.vector ?? embed.vectors[0]).length, 1024) } : {}), ...(Number.isFinite(floor) && this.env.SMRITI_EMBED_FLOOR ? { floor } : {}) };
+    const common = { ...(this.env.SMRITI_BRAIN === "off" ? { brain: false } : {}), ...(embed ? { embed, dim: Math.min((embed.vector ?? embed.vectors[0]).length, dimsCap(this.env)) } : {}), ...(readVars(this.env) ? { read: readVars(this.env) } : {}), ...(Number.isFinite(floor) && this.env.SMRITI_EMBED_FLOOR ? { floor } : {}), ...(this.relay.configured ? { delete_webhook: true } : {}) };
     let chat;
+    if (reranks(this.env) && want?.query) { // the wasm says what would be scored, the model scores it, the call is then run with the scores
+      const ask = this.#wasm({ op: "rerank_ask", scopes, body, ...common });
+      const r0 = performance.now();
+      const scored = ask.texts?.length > 1 ? await rerankScores(this.env, ask.query, ask.texts) : null;
+      embedMs += performance.now() - r0;
+      if (scored) common.rerank = scored;
+    }
     const hooks = hooksOf(this.env);
     if (hooks.length) { // hooks are configured: ask them first (hooks.mjs), then run the call with their answers
       const ask = want?.answer ? { question: want.question } : undefined;
@@ -245,7 +317,9 @@ export class SmritiStore extends DurableObject {
   }
   async #finish(out, embed, embedMs) {
     if (out.err) throw new Error(out.err);
-    if (out.erased) { await this.ctx.storage.deleteAll(); await this.ctx.storage.deleteAlarm(); }
+    this.relay.after(out); // the delete notification, in the background: the call never waits for it
+    if (out.forgot || out.erased) queryCache.clear(); // a cached question may repeat a forgotten note's words
+    if (out.erased) { this.memo.clear(); await this.ctx.storage.deleteAll(); await this.ctx.storage.deleteAlarm(); }
     // Work is queued only when a model is set and a note was stored without its vector: the alarm exists only then.
     else {
       if (out.backfill || (out.wrote && this.env.SMRITI_EMBED_MODEL && !embed)) await this.#arm(2000);
@@ -259,6 +333,7 @@ export class SmritiStore extends DurableObject {
     try {
       const list = JSON.parse(text).statements;
       if (!Array.isArray(list)) return new Response('{"error":"statements required"}', { status: 400 });
+      this.memo.clear();
       for (const q of list) this.ctx.storage.sql.exec(String(q));
       const r = this.#wasm({ op: "recreate" });
       if (r.err) return new Response(JSON.stringify({ error: r.err }), { status: 400 });
@@ -292,10 +367,10 @@ export class SmritiStore extends DurableObject {
       if (asks.err) console.log(`alarm: brain ask failed: ${asks.err}`);
       if (asks.asks?.length) { // units of model work: the calls are async, the store is not held across them
         const t0 = Date.now();
-        const replies = await Promise.all(asks.asks.map((m) => chatText(this.env, m, 3000, this.#extras("brain"), "brain"))); // a unit lists many facts: the answer's cap would cut the JSON off
+        const replies = await Promise.all(asks.asks.map((m) => chatText(this.env, m, 6000, this.#extras("brain"), "brain"))); // a unit lists many facts: the answer's cap would cut the JSON off
         console.log(`alarm: brain model units ${replies.length}, replies ${replies.map((x) => (x ? x.length : 0)).join("/")} chars, ${Date.now() - t0} ms`);
         for (const reply of replies) {
-          const done = this.#wasm({ op: "brain_answer", model, reply: reply || null });
+          const done = this.#wasm({ op: "brain_answer", model, reply: reply || null, ...(this.env.SMRITI_FACT_OPS ? { ops: this.env.SMRITI_FACT_OPS } : {}) });
           if (done.err) console.log(`alarm: brain answer failed: ${done.err}`);
           if (!reply) break; // a failed unit delays the cursor; the units after it are asked again
         }
@@ -324,14 +399,14 @@ export class SmritiStore extends DurableObject {
     const model = this.env.SMRITI_EMBED_MODEL;
     if (!model) return;
     try {
-      const todo = this.#wasm({ op: "missing", limit: 32 });
+      const todo = this.#wasm({ op: "missing", limit: batchSize(this.env), ...(readVars(this.env) ? { read: readVars(this.env) } : {}) });
       if (todo.err) throw new Error(todo.err);
       if (!todo.items.length) { sql.exec("DELETE FROM smriti_job"); return; } // drained: no model call, no new alarm
       // One request for the whole batch (the model's API takes a list).
       const got = await embedMany(this.env, todo.items.map(([, text]) => text));
       if (!got) throw new Error("embedding failed");
       const items = todo.items.map(([id], i) => ({ id, model, vector: got.vectors[i] }));
-      const dim = Math.min(items[0].vector.length, 1024);
+      const dim = Math.min(items[0].vector.length, dimsCap(this.env));
       // The model or its width may have changed since the stored vectors were made: drop them all and start again.
       const re = this.#wasm({ op: "reconcile", model, dim });
       if (re.err) throw new Error(re.err);
@@ -340,7 +415,7 @@ export class SmritiStore extends DurableObject {
       if (put.err) throw new Error(put.err);
       sql.exec("DELETE FROM smriti_job");
       // A short batch means the queue is empty: no further alarm. A full one may have more behind it.
-      if (todo.items.length >= 32 || put.reset) await this.ctx.storage.setAlarm(Date.now() + 500);
+      if (todo.items.length >= batchSize(this.env) || put.reset) await this.ctx.storage.setAlarm(Date.now() + 500);
     } catch (e) {
       console.log(`alarm: backfill step failed: ${e?.message || e}`);
       if (fails + 1 >= 8) { console.log("alarm: backfill gave up; the next write that finds a failing model starts it again"); sql.exec("DELETE FROM smriti_job"); return; }

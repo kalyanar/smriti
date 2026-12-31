@@ -39,6 +39,8 @@ extern crate alloc;
 pub mod brain;
 #[cfg(feature = "check")]
 pub mod check;
+#[cfg(feature = "notes")]
+pub mod context;
 /// The hooks a domain extension implements, and the registry that holds it.
 #[cfg(feature = "brain")]
 pub mod domain;
@@ -65,6 +67,7 @@ pub mod recall;
 #[cfg(feature = "notes")]
 pub mod store;
 pub mod time;
+pub mod when;
 #[cfg(feature = "time")]
 pub mod timeline;
 #[cfg(feature = "notes")]

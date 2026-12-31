@@ -43,7 +43,6 @@ use crate::json::Value;
 use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::vec;
 use alloc::vec::Vec;
 
 /// The six checks, in order, plus the wording rules (dosing, trend, thin data) the answer contract also runs.
@@ -170,32 +169,28 @@ fn spans(s: &str) -> Vec<(usize, usize, String)> {
     out
 }
 
+/// Whether one letter changed, added or left out turns `a` into `b`. A quote search asks this of every pair of words, so it
+/// allocates nothing.
 fn char_edit_le1(a: &str, b: &str) -> bool {
-    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
-    if a.len().abs_diff(b.len()) > 1 {
+    let (la, lb) = (a.chars().count(), b.chars().count());
+    if la.abs_diff(lb) > 1 {
         return false;
     }
-    let (mut i, mut j, mut diff) = (0, 0, 0);
-    while i < a.len() && j < b.len() {
-        if a[i] == b[j] {
-            i += 1;
-            j += 1;
-            continue;
-        }
-        diff += 1;
-        if diff > 1 {
-            return false;
-        }
-        if a.len() > b.len() {
-            i += 1;
-        } else if b.len() > a.len() {
-            j += 1;
-        } else {
-            i += 1;
-            j += 1;
+    let (mut a, mut b) = (a.chars(), b.chars());
+    loop {
+        match (a.next(), b.next()) {
+            (Some(x), Some(y)) if x == y => {}
+            // The first difference: what is left must be the same, past the letter the longer word has more.
+            (Some(x), Some(y)) => {
+                return match la.cmp(&lb) {
+                    core::cmp::Ordering::Equal => a.eq(b),
+                    core::cmp::Ordering::Greater => core::iter::once(y).chain(b).eq(a),
+                    core::cmp::Ordering::Less => core::iter::once(x).chain(a).eq(b),
+                };
+            }
+            _ => return true,
         }
     }
-    diff + (a.len() - i) + (b.len() - j) <= 1
 }
 fn word_eq(a: &str, b: &str) -> bool {
     a == b || (a.chars().count() >= 5 && b.chars().count() >= 5 && char_edit_le1(a, b))
@@ -203,13 +198,15 @@ fn word_eq(a: &str, b: &str) -> bool {
 /// Word-level edit distance between a quote and a window of a row.
 fn word_dist(q: &[String], w: &[&str]) -> usize {
     let mut prev: Vec<usize> = (0..=w.len()).collect();
+    let mut cur: Vec<usize> = Vec::with_capacity(w.len() + 1);
     for (i, qa) in q.iter().enumerate() {
-        let mut cur = vec![i + 1];
+        cur.clear();
+        cur.push(i + 1);
         for (j, wb) in w.iter().enumerate() {
             let sub = prev[j] + usize::from(!word_eq(qa, wb));
             cur.push(sub.min(prev[j + 1] + 1).min(cur[j] + 1));
         }
-        prev = cur;
+        core::mem::swap(&mut prev, &mut cur);
     }
     prev[w.len()]
 }
@@ -537,6 +534,9 @@ pub fn check_names(text: &str, known: &[String], cited: &Cited) -> Result<(), Fa
 /// Check 5: "X said ..." needs a cited row sent by X; "X thinks ..." needs a take, and takes are not built (B5).
 pub fn check_attribution(text: &str, known: &[String], cited: &Cited) -> Result<(), Failure> {
     let ws = qwords(&outside_quotes(text));
+    // The cited messages the claim's quotes are words of. Finding them searches every message, and it is the same for
+    // every name in the claim, so it is done once, when the first name needs it.
+    let mut bound: Option<Vec<&(String, String)>> = None;
     for name in known {
         let toks = name_tokens(name);
         if toks.is_empty() {
@@ -559,8 +559,10 @@ pub fn check_attribution(text: &str, known: &[String], cited: &Cited) -> Result<
                 return Err(bad(Check::Attribution, "take_unsupported", "What someone thinks needs a recorded take held by them: cite a result of the takes tool whose holder is that person, or quote their own words from a cited message, or state only what the record says"));
             }
             // A quote is bound to the row it came from: the sender of that row must be the person.
-            let quotes: Vec<String> = quoted_spans(text).into_iter().map(|(a, z)| text[a..z].to_string()).filter(|q| qwords(q).len() >= 2).collect();
-            let bound: Vec<&(String, String)> = cited.messages.iter().filter(|m| quotes.iter().any(|q| find_quote(q, core::slice::from_ref(&m.0)).is_some())).collect();
+            let bound = bound.get_or_insert_with(|| {
+                let quotes: Vec<String> = quoted_spans(text).into_iter().map(|(a, z)| text[a..z].to_string()).filter(|q| qwords(q).len() >= 2).collect();
+                cited.messages.iter().filter(|m| quotes.iter().any(|q| find_quote(q, core::slice::from_ref(&m.0)).is_some())).collect()
+            });
             let held = if bound.is_empty() { cited.senders.iter().any(|s| toks.iter().any(|t| corpus_has(s, t))) } else { bound.iter().any(|m| toks.iter().any(|t| corpus_has(&m.1, t))) };
             if verb_at(SAID) && !held {
                 return Err(bad(Check::Attribution, "wrong_holder", "Someone is said to have written this, but no cited message was sent by them: cite their own message or say who did"));
@@ -667,8 +669,13 @@ pub fn names_in_results(results: &[(String, String, Value)], extra: &[String]) -
                 let person = v.text("kind") == "person";
                 for (k, x) in f {
                     match x {
-                        Value::Str(s) if (matches!(k.as_str(), "from" | "who" | "by" | "person") || (person && k == "name")) && !s.trim().is_empty() && lower(s) != "the parent" && !seen.contains(s) => {
-                            seen.push(s.clone())
+                        Value::Str(s) if matches!(k.as_str(), "from" | "who" | "by" | "person") || (person && k == "name") => {
+                            // `by` is a sender's name and relation, "Name (relation)": the person is the name, once. A
+                            // relation is no one's name, and each extra entry is looked for in every claim again.
+                            let s = if k == "by" { s.rsplit_once(" (").filter(|_| s.ends_with(')')).map_or(s.as_str(), |x| x.0) } else { s.as_str() };
+                            if !s.trim().is_empty() && lower(s) != "the parent" && !seen.iter().any(|x| x == s) {
+                                seen.push(s.to_string());
+                            }
                         }
                         other => walk(other, seen),
                     }
@@ -983,7 +990,7 @@ pub fn destutter(text: &str) -> String {
     let words: Vec<&str> = text.split(' ').collect();
     let same = |a: &str, b: &str| a.trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case(b.trim_matches(|c: char| !c.is_alphanumeric()));
     for k in 2..=6usize {
-        if words.len() >= 2 * k + 1 && (0..k).all(|i| same(words[i], words[k + i])) && words[..k].iter().all(|w| !w.is_empty()) {
+        if words.len() > 2 * k && (0..k).all(|i| same(words[i], words[k + i])) && words[..k].iter().all(|w| !w.is_empty()) {
             return words[k..].join(" ");
         }
     }
@@ -1129,4 +1136,17 @@ pub fn page_claim(kind: &str, text: &str, compute: &str, cited: &Cited, known: &
         }
     }
     Ok(repaired)
+}
+
+#[cfg(test)]
+mod one_letter {
+    #[test]
+    fn one_letter_changed_added_or_left_out_and_no_more() {
+        for (a, b) in [("requests", "request"), ("request", "requests"), ("karthik", "karthim"), ("water", "wager"), ("water", "water"), ("ater", "water"), ("waer", "water"), ("கார்த்திக்", "கார்த்திக")] {
+            assert!(super::char_edit_le1(a, b), "{a} {b}");
+        }
+        for (a, b) in [("requests", "reques"), ("water", "wagon"), ("abcde", "bcdea"), ("karthik", "kartihk"), ("water", "waters2")] {
+            assert!(!super::char_edit_le1(a, b), "{a} {b}");
+        }
+    }
 }

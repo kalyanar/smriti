@@ -25,7 +25,9 @@ npx wrangler deploy                           # builds the wasm (build-wasm.sh),
 
 The secret must exist before an agent can sign in (without it every approval is refused). `wrangler deploy` prints
 your URL, for example `https://smriti.<you>.workers.dev`. Optional: `npx wrangler secret put SMRITI_API_TOKEN` makes a
-static bearer (read and write) for scripts that cannot do OAuth; leave it unset otherwise.
+static bearer (read and write) for scripts that cannot do OAuth; leave it unset otherwise. Optional too: a delete webhook
+(`[vars] SMRITI_DELETE_WEBHOOK_URL` and `npx wrangler secret put SMRITI_DELETE_WEBHOOK_SECRET`) tells a URL which notes were
+deleted; `SMRITI_DELETE_WEBHOOK_SERVICE` delivers through a service binding (needed when the receiver is another Worker on the same zone); see [docs/DELETE-WEBHOOK.md](../../docs/DELETE-WEBHOOK.md).
 
 ## Connect an agent
 
@@ -43,6 +45,14 @@ that cannot use OAuth sends `Authorization: Bearer <SMRITI_API_TOKEN>`.
 `memory_remember` (one note, or `notes` for up to 100 with dates), `memory_update`, `memory_forget`, `memory_import_chat`,
 `memory_resolve`, `memory_person` (write); and, only for a client you approved with the erase scope, `memory_erase` (destroys the
 object's storage).
+
+## Cost levers (optional `[vars]`)
+
+`SMRITI_SEARCH_MODE` / `SMRITI_ANSWER_MODE` (`notes` or `snippets`), `SMRITI_SNIPPET_CHARS`, `SMRITI_SEARCH_LIMIT`, `SMRITI_PROMPT_STABLE=1`, `SMRITI_IMPORT_UNIT` / `_WINDOW` / `_OVERLAP` / `_GAP_MIN`, `SMRITI_FUSION_KEYWORD` / `_VECTOR` / `_RRF_C`, `SMRITI_KEYWORD_MODE` / `_STOP`,
+`SMRITI_QUERY_CACHE` (entries, 0 = off), `SMRITI_EMBED_BATCH`, `SMRITI_EMBED_DIMS` (changing it re-embeds every note) and
+`SMRITI_EMBED_API_DIMS=1`. `SMRITI_READ` (`auto`, the default, `facts` or `notes`) says what a read is answered from; snippet mode and
+neighbouring messages apply to `notes` reads. The others are off or unchanged when unset; the main README's cost section describes
+each one and what it logs.
 
 ## Try it locally first (no account)
 

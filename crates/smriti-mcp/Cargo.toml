@@ -11,7 +11,7 @@ smriti-memory = { path = "../memory", default-features = false, features = ["not
 serde_json = "1"
 
 [dev-dependencies]
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.40", features = ["bundled"] }
 smriti-memory = { path = "../memory", default-features = false, features = ["notes", "brain", "native"] }
 
 [[example]]

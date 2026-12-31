@@ -192,14 +192,14 @@ fn the_vector_leg_honours_the_scope() {
     let (mut d, e) = (db(), env());
     let mut toy = Toy;
     let mut put = |d: &mut Native, text: &str, subject: &str| {
-        let mut m = Models { embed: Some(&mut toy), chat: None, dim: 8, brain: false, floor: None };
+        let mut m = Models { read: Default::default(), embed: Some(&mut toy), chat: None, dim: 8, brain: false, floor: None, rerank: None };
         let b = body("memory_remember", json!({"text":text,"subject":subject}));
         handle(d, &e, Scopes::ALL, &b, &mut m);
     };
     put(&mut d, "ben drives a car", "ben");
     put(&mut d, "ben has a vehicle too", "ben");
     put(&mut d, "ana has an automobile", "ana");
-    let mut m = Models { embed: Some(&mut toy), chat: None, dim: 8, brain: false, floor: None };
+    let mut m = Models { read: Default::default(), embed: Some(&mut toy), chat: None, dim: 8, brain: false, floor: None, rerank: None };
     let b = body("memory_search", json!({"query":"car","limit":1,"scope":{"subjects":["ana"]}}));
     let r: Value = serde_json::from_str(&handle(&mut d, &e, Scopes::ALL, &b, &mut m).0.unwrap()).unwrap();
     assert_eq!(ok(&r)["vector"], "used");
@@ -225,7 +225,7 @@ fn answer_never_sees_out_of_scope_or_filtered_notes() {
     let mut a = Limit::new(&log);
     a.scope = Some(scoped(&["ana"]));
     let mut chat = Spy(seen.clone());
-    let mut m = Models { embed: None, chat: Some(&mut chat), dim: 0, brain: true, floor: None };
+    let mut m = Models { read: Default::default(), embed: None, chat: Some(&mut chat), dim: 0, brain: true, floor: None, rerank: None };
     with(&mut d, &e, &mut a, "memory_answer", json!({"question":"what is the tea order"}), &mut m);
     let prompt = seen.borrow().clone();
     assert!(prompt.contains("one pot of tea"), "{prompt}");
@@ -236,7 +236,7 @@ fn answer_never_sees_out_of_scope_or_filtered_notes() {
     let mut a = Limit::new(&log2);
     a.hide = Some(ana.clone());
     let mut chat = Spy(seen.clone());
-    let mut m = Models { embed: None, chat: Some(&mut chat), dim: 0, brain: true, floor: None };
+    let mut m = Models { read: Default::default(), embed: None, chat: Some(&mut chat), dim: 0, brain: true, floor: None, rerank: None };
     with(&mut d, &e, &mut a, "memory_answer", json!({"question":"what is the tea order"}), &mut m);
     let prompt = seen.borrow().clone();
     assert!(!prompt.contains("one pot of tea"), "a hidden note reached the model: {prompt}");
@@ -359,4 +359,80 @@ fn without_hooks_it_is_the_same_as_before() {
         out
     };
     assert_eq!(run(true), run(false));
+}
+
+/// One call on a connection that carries its own scope, with no hooks.
+fn limited(db: &mut Native, e: &E, a: &mut Access, tool: &str, args: Value, models: &mut Models) -> Value {
+    serde_json::from_str(&smriti_mcp::handle_with(db, e, a, &body(tool, args), models).0.unwrap()).unwrap()
+}
+
+#[test]
+fn snippets_never_leak_out_of_scope_text() {
+    let (mut d, e) = (db(), env());
+    let filler = "A long sentence about nothing at all that pads the note. ".repeat(12);
+    plain(&mut d, &e, "memory_remember", json!({"text":format!("{filler}Ana drinks jasmine tea every morning. {filler}"),"subject":"ana"}));
+    plain(&mut d, &e, "memory_remember", json!({"text":format!("{filler}Ben hides the vault code under the teapot, tea tea tea. {filler}"),"subject":"ben","kind":"secret"}));
+    let mut a = Access::open(Scopes::ALL);
+    a.scope = Some(scoped(&["ana"]));
+    let mut m = Models::none();
+    // asked per call, and as the host default: both are cut from in-scope hits only
+    for (args, default_snippets) in [(json!({"query":"tea","limit":10,"mode":"snippets"}), false), (json!({"query":"tea","limit":10}), true)] {
+        if default_snippets { m.read.search_mode = smriti_mcp::cheap::Mode::Snippets }
+        let r = limited(&mut d, &e, &mut a, "memory_search", args, &mut m);
+        let text = ok(&r).to_string();
+        assert_eq!(ok(&r)["count"], 1, "{text}");
+        assert!(text.contains("jasmine"), "{text}");
+        assert!(!text.contains("vault") && !text.contains("teapot") && !text.contains("Ben"), "out-of-scope text in a snippet: {text}");
+        assert_eq!(ok(&r)["hits"][0]["snippet"], true);
+        assert!(ok(&r)["cost"]["chars_saved"].as_u64().unwrap() > 0);
+    }
+}
+
+/// Every tool, on a connection limited to `ana`: `ben`'s records are never read or changed.
+#[test]
+fn no_tool_reads_or_changes_another_owners_record() {
+    let (mut d, e) = (db(), env());
+    let (ana, ben) = two_people(&mut d, &e);
+    let dump = |d: &mut Native| {
+        let rows = d.query("SELECT key, subject, body, state FROM smriti_mem_item WHERE subject = 'ben' ORDER BY id", &[]).unwrap();
+        format!("{rows:?}")
+    };
+    let before = dump(&mut d);
+    let mut models = Models::none();
+    let mut a = Access::open(Scopes::ALL);
+    a.scope = Some(scoped(&["ana"]));
+    let reads = [("memory_search", json!({"query":"tea"})), ("memory_export", json!({})), ("memory_item", json!({"key":ana}))];
+    for (tool, args) in reads {
+        let r = limited(&mut d, &e, &mut a, tool, args, &mut models);
+        assert!(!ok(&r).to_string().contains("ben"), "{tool}: {r}");
+    }
+    let refused = [
+        ("memory_item", json!({"key":ben})), ("memory_update", json!({"key":ben,"text":"changed"})), ("memory_forget", json!({"key":ben})),
+        ("memory_remember", json!({"text":"planted","subject":"ben"})), ("memory_pages", json!({})), ("memory_people", json!({})),
+        ("memory_facts", json!({})), ("memory_resolve", json!({"id":1,"side":"a"})), ("memory_person", json!({"action":"remove","person":"ben"})),
+        ("memory_import_chat", json!({"text":"15/03/2026, 9:00 am - Ben: hi"})), ("memory_erase", json!({"confirm":"erase everything"})),
+    ];
+    for (tool, args) in refused {
+        failed(&limited(&mut d, &e, &mut a, tool, args, &mut models));
+    }
+    assert_eq!(dump(&mut d), before);
+}
+
+/// With the brain on, another subject's note keeps its subject on every record and derives nothing under the owner.
+#[test]
+fn another_subjects_note_derives_nothing_under_the_owner() {
+    let (mut d, e) = (db(), env());
+    let mut models = Models { brain: true, ..Models::none() };
+    let mut a = Access::open(Scopes::ALL);
+    let r = limited(&mut d, &e, &mut a, "memory_remember", json!({"text":"Ben met Nirmala at the market. Nirmala likes mangoes.","subject":"ben"}), &mut models);
+    let key = ok(&r)["key"].as_str().unwrap().to_string();
+    ok(&limited(&mut d, &e, &mut a, "memory_update", json!({"key":key,"text":"Ben met Nirmala at the park. Nirmala likes plums."}), &mut models));
+    for i in 0..40 {
+        smriti_mcp::brain_step(&mut d, 1_800_000_000_000 + i, None).unwrap();
+    }
+    let count = |d: &mut Native, q: &str| d.query(q, &[]).unwrap()[0][0].int().unwrap();
+    assert_eq!(count(&mut d, "SELECT COUNT(*) FROM smriti_mem_event WHERE subject = 'ben'"), 2);
+    assert_eq!(count(&mut d, "SELECT COUNT(*) FROM smriti_mem_event WHERE subject <> 'ben'"), 0);
+    assert_eq!(count(&mut d, "SELECT COUNT(*) FROM smr_triage"), 0);
+    assert_eq!(count(&mut d, "SELECT COUNT(*) FROM smr_page WHERE compiled LIKE '%Nirmala%' OR compiled LIKE '%Ben %'"), 0);
 }

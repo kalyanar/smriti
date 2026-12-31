@@ -5,7 +5,7 @@ use smriti_memory::{Db, MemoryError, Sql};
 use serde_json::{Value, json};
 use smriti_mcp::access::{Access, Target, parse_scope};
 use smriti_mcp::hooks::{Chain, Preset, Presets};
-use smriti_mcp::{Env, Models, Precomputed, PrecomputedChat, Scopes};
+use smriti_mcp::{AskedRerank, Env, Models, Precomputed, PrecomputedChat, PrecomputedRerank, Rerank, Scopes};
 use std::cell::{Cell, RefCell};
 
 #[link(wasm_import_module = "env")]
@@ -22,6 +22,8 @@ thread_local! {
     static BODY: RefCell<Vec<Box<dyn FnOnce() -> bool>>> = const { RefCell::new(Vec::new()) };
     /// The tables were made since this activation began (asked once, not on every request).
     static MADE: Cell<bool> = const { Cell::new(false) };
+    /// This request asked for the notes it deletes (the shell has a delete webhook configured): see `Env::wants_deleted`.
+    static WANT_DELETED: Cell<bool> = const { Cell::new(false) };
 }
 
 fn take(packed: u64) -> Vec<u8> {
@@ -103,6 +105,16 @@ pub extern "C" fn tx_body() -> u32 {
     if body() { 0 } else { 1 }
 }
 
+/// The read defaults the shell passes (`read`: the SMRITI_SEARCH_MODE, ... vars as strings); absent means the defaults.
+fn read_cfg(request: &Value) -> smriti_mcp::cheap::ReadCfg {
+    smriti_mcp::cheap::ReadCfg::from_lookup(&|k| request["read"][k].as_str().map(str::to_string)).0
+}
+
+/// The reranker's scores the shell fetched for this message (`rerank`: `[[text, score], ..]`).
+fn rerank_of(request: &Value) -> Option<PrecomputedRerank> {
+    request["rerank"].as_array().map(|a| PrecomputedRerank(a.iter().filter_map(|p| Some((p[0].as_str()?.to_string(), p[1].as_f64()? as f32))).collect()))
+}
+
 struct Host;
 impl Env for Host {
     fn now_ms(&self) -> i64 {
@@ -110,6 +122,9 @@ impl Env for Host {
     }
     fn random(&self, out: &mut [u8]) {
         unsafe { h_random(out.as_mut_ptr(), out.len()) }
+    }
+    fn wants_deleted(&self) -> bool {
+        WANT_DELETED.with(Cell::get)
     }
 }
 
@@ -144,6 +159,7 @@ fn serve(request: Value) -> Value {
         }
         MADE.with(|m| m.set(true));
     }
+    WANT_DELETED.with(|w| w.set(request["delete_webhook"].as_bool() == Some(true)));
     // The shell embedded the call's text already (its model call is async); `embed` is that vector.
     let mut pre = request["embed"]["vector"].as_array().map(|a| Precomputed {
         model: request["embed"]["model"].as_str().unwrap_or("").to_string(),
@@ -160,7 +176,8 @@ fn serve(request: Value) -> Value {
     }
     let dim = request["dim"].as_u64().unwrap_or(0) as usize;
     let mut chat = request["chat"].as_str().map(|r| PrecomputedChat(r.to_string()));
-    let mut models = Models { embed: pre.as_mut().map(|p| p as &mut dyn smriti_memory::Embedder), chat: chat.as_mut().map(|c| c as &mut dyn smriti_mcp::Chat), dim, brain: request["brain"].as_bool().unwrap_or(true), floor: request["floor"].as_f64().map(|f| f as f32) };
+    let mut rerank = rerank_of(&request);
+    let mut models = Models { rerank: rerank.as_mut().map(|r| r as &mut dyn Rerank), embed: pre.as_mut().map(|p| p as &mut dyn smriti_memory::Embedder), chat: chat.as_mut().map(|c| c as &mut dyn smriti_mcp::Chat), dim, brain: request["brain"].as_bool().unwrap_or(true), floor: request["floor"].as_f64().map(|f| f as f32), read: read_cfg(&request) };
     let mut access = Access { scopes: Scopes::parse(scopes), scope: None };
     // `hooks` (set when the host has remote hooks): the answers fetched for this message, run as one hook (see `presets_of`).
     let hooks = request.get("hooks").filter(|a| a.is_object());
@@ -186,7 +203,10 @@ fn serve(request: Value) -> Value {
     if after.erased {
         MADE.with(|m| m.set(false));
     }
-    json!({"body":reply,"erased":after.erased,"wrote":after.wrote,"backfill":after.backfill,"brain":after.brain,"finished":finished})
+    // The delete notification's events (docs/DELETE-WEBHOOK.md), built here so there is one copy of the body; the shell sends them.
+    let webhook: Vec<Value> = smriti_mcp::webhook::events_of(&after, &Host).into_iter().map(|e| json!({"id":e.id,"body":e.body})).collect();
+    WANT_DELETED.with(|w| w.set(false));
+    json!({"body":reply,"erased":after.erased,"forgot":after.forgot,"wrote":after.wrote,"backfill":after.backfill,"brain":after.brain,"finished":finished,"webhook":webhook})
 }
 
 #[unsafe(no_mangle)]
@@ -238,7 +258,7 @@ fn job(op: &str, request: &Value) -> Value {
             // The next unit of model work as chat messages, or null. The shell makes the (async) call and answers with `brain_answer`.
             "brain_ask" => Ok(json!({"messages":smriti_mcp::brain_ask(db, Host.now_ms(), request["model"].as_str().unwrap_or(""))?})),
             "brain_asks" => Ok(json!({"asks":smriti_mcp::brain_asks(db, Host.now_ms(), request["model"].as_str().unwrap_or(""), request["most"].as_u64().unwrap_or(1).clamp(1, 12) as usize)?})),
-            "brain_answer" => Ok(json!({"written":smriti_mcp::brain_answer(db, Host.now_ms(), request["model"].as_str().unwrap_or(""), request["reply"].as_str())?})),
+            "brain_answer" => Ok(json!({"written":smriti_mcp::brain_answer_with(db, Host.now_ms(), request["model"].as_str().unwrap_or(""), request["reply"].as_str(), request["ops"].as_str())?})),
             // The cycle's job row as counts and a short state (never a message): for the host's log.
             "brain_state" => Ok(json!({"job":smriti_mcp::brain_state(db)?})),
             // The fields that turn the chat model's thinking off, from the one shared table.
@@ -246,16 +266,56 @@ fn job(op: &str, request: &Value) -> Value {
             "reconcile" => Ok(json!({"reset":smriti_mcp::reconcile(db, request["model"].as_str().unwrap_or(""), dim)?})),
             "missing" => {
                 let reset = false;
-                let items: Vec<Value> = smriti_mcp::missing(db, request["limit"].as_u64().unwrap_or(20) as usize)?.into_iter().map(|(id, t)| json!([id, t])).collect();
+                let items: Vec<Value> = smriti_mcp::missing_with(db, request["limit"].as_u64().unwrap_or(20) as usize, &read_cfg(request))?.into_iter().map(|(id, t)| json!([id, t])).collect();
                 Ok(json!({"items":items,"reset":reset}))
             }
             // What a message would ask its hooks, in order, with nothing run: `{"op":"hook_plan","scopes":s,"body":b,"hooks":{"scope":..}}`
             // -> `{"ops":[{seq,name,args,targets:[{kind,subject,id}]}]}`. The shell asks the remote hooks and runs the message with their answers.
             "hook_plan" => {
                 let scope = parse_scope(&request["hooks"]["scope"]).map_err(MemoryError)?;
-                let mut models = Models { embed: None, chat: None, dim, brain: false, floor: None };
+                let mut rerank = rerank_of(request);
+                let mut models = Models { rerank: rerank.as_mut().map(|r| r as &mut dyn Rerank), embed: None, chat: None, dim, brain: false, floor: None, read: read_cfg(request) };
                 let ops = smriti_mcp::hooks::plan(db, &Host, scope, Scopes::parse(request["scopes"].as_str().unwrap_or("")), request["body"].as_str().unwrap_or(""), &mut models);
                 Ok(json!({"ops":ops.iter().map(|o| json!({"seq":o.seq,"name":o.name,"args":o.args,"targets":o.targets.iter().map(|t| json!({"kind":t.kind,"subject":t.subject,"id":t.id})).collect::<Vec<_>>()})).collect::<Vec<_>>()}))
+            }
+            // The delete notification's outbox (docs/DELETE-WEBHOOK.md). The shell sends; these keep what failed. `put` makes the table on the
+            // first failure, `due` lists the events whose next try has come (nothing when the table does not exist).
+            "webhook_put" => {
+                let e = smriti_mcp::webhook::Event { id: request["id"].as_str().unwrap_or("").into(), body: request["body"].as_str().unwrap_or("").into() };
+                smriti_mcp::webhook::put(db, &e, Host.now_ms())?;
+                Ok(json!({}))
+            }
+            "webhook_due" => {
+                let items = smriti_mcp::webhook::due(db, Host.now_ms(), request["limit"].as_u64().unwrap_or(20).clamp(1, 100) as usize)?;
+                let waiting = smriti_mcp::webhook::waiting(db)?;
+                Ok(json!({"items":items.iter().map(|p| json!({"queued_ms":p.queued_ms,"id":p.id,"body":p.body,"tries":p.tries})).collect::<Vec<_>>(),"waiting":waiting}))
+            }
+            "webhook_sent" | "webhook_failed" => {
+                let p = smriti_mcp::webhook::Pending { queued_ms: request["queued_ms"].as_i64().unwrap_or(0), id: request["id"].as_str().unwrap_or("").into(), body: String::new(), tries: request["tries"].as_u64().unwrap_or(0) as u32 };
+                if op == "webhook_sent" { smriti_mcp::webhook::sent(db, &p)? } else { smriti_mcp::webhook::failed(db, &p, Host.now_ms())? }
+                Ok(json!({"waiting":smriti_mcp::webhook::waiting(db)?}))
+            }
+            "webhook_status" => {
+                let s = smriti_mcp::webhook::status(db)?;
+                Ok(json!({"waiting":s.waiting,"dropped":s.dropped}))
+            }
+            // What a search or an answer would have the reranker score: `{"op":"rerank_ask","scopes":s,"body":b,"embed":{..},"dim":d}`
+            // -> `{"query":q,"texts":[..]}` (empty when there is nothing to score). The message is run read-only and its reply dropped.
+            "rerank_ask" => {
+                let mut pre = request["embed"]["vector"].as_array().map(|a| Precomputed {
+                    model: request["embed"]["model"].as_str().unwrap_or("").to_string(),
+                    vector: a.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect(),
+                    batch: Vec::new(),
+                });
+                let mut asked = AskedRerank::default();
+                let body = request["body"].as_str().unwrap_or("");
+                // Only a read is run here: anything else would be done twice.
+                let tool = serde_json::from_str::<Value>(body).ok().filter(|m| m["method"] == "tools/call").map(|m| m["params"]["name"].clone());
+                if tool.is_some_and(|t| t == "memory_search" || t == "memory_answer") {
+                    let mut models = Models { rerank: Some(&mut asked), embed: pre.as_mut().map(|p| p as &mut dyn smriti_memory::Embedder), chat: None, dim, brain: true, floor: request["floor"].as_f64().map(|f| f as f32), read: read_cfg(request) };
+                    smriti_mcp::handle(db, &Host, Scopes::parse(request["scopes"].as_str().unwrap_or("")), body, &mut models);
+                }
+                Ok(json!({"query":asked.question,"texts":asked.texts}))
             }
             // The question's prompt, for the shell's chat call: `{"op":"answer_prepare","question":q,"embed":{..},"dim":d}`.
             "answer_prepare" => {
@@ -264,7 +324,8 @@ fn job(op: &str, request: &Value) -> Value {
                     vector: a.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect(),
                     batch: Vec::new(),
                 });
-                let mut models = Models { embed: pre.as_mut().map(|p| p as &mut dyn smriti_memory::Embedder), chat: None, dim, brain: true, floor: request["floor"].as_f64().map(|f| f as f32) };
+                let mut rerank = rerank_of(request);
+                let mut models = Models { rerank: rerank.as_mut().map(|r| r as &mut dyn Rerank), embed: pre.as_mut().map(|p| p as &mut dyn smriti_memory::Embedder), chat: None, dim, brain: true, floor: request["floor"].as_f64().map(|f| f as f32), read: read_cfg(request) };
                 let question = request["question"].as_str().unwrap_or("");
                 let now = unsafe { h_now() } as i64;
                 // With hooks (`auth`): `{"auth":{"scope":..,"candidates":true}}` lists the notes that would be offered,

@@ -45,6 +45,7 @@ pub fn severity_of(attribute: &str) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn insert(db: &mut dyn Db, subject: &str, section: &str, a: &str, b: &str, entity: &str, attribute: &str, severity: &str, kind: &str, confidence: i64, pair: &str, now_ms: i64) -> Result<bool> {
     Ok(db.exec(
         "INSERT OR IGNORE INTO smr_contradiction(subject, section, a, b, entity, attribute, severity, kind, confidence, pair_hash, status, recorded_ms) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)",

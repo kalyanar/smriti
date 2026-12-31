@@ -118,6 +118,20 @@ async function before(entries, principal, op, client) {
   return st;
 }
 
+/// For each of `have`, the entry of `got` (what a hook returned) that stands for it, or undefined; each used once: the one with
+/// the same text where there is one, else the next with the same key (a redacted text). One note can have several entries (its facts).
+function matchBack(have, got) {
+  const left = [...got], out = new Array(have.length);
+  for (const exact of [true, false]) {
+    have.forEach((h, i) => {
+      if (out[i]) return;
+      const j = left.findIndex((g) => g?.key === h.key && (!exact || g.text === h.text));
+      if (j >= 0) out[i] = left.splice(j, 1)[0];
+    });
+  }
+  return out;
+}
+
 /// `after` for a list of notes `[{key, kind, subject, text}]`: each listening hook may only remove notes or redact text.
 async function afterNotes(st, principal, name, notes, client) {
   let cur = notes;
@@ -126,12 +140,7 @@ async function afterNotes(st, principal, name, notes, client) {
     try {
       const r = await e.post("/after", { request_id: st.rid, principal, ...who(client), op: name, output: { notes: cur } });
       if (!Array.isArray(r?.notes)) throw new Error("no notes in the reply");
-      const next = [];
-      for (const n of r.notes) {
-        const was = cur.find((c) => c.key === n?.key);
-        if (was && !next.some((x) => x.key === was.key)) next.push({ ...was, text: typeof n.text === "string" ? n.text : was.text });
-      }
-      cur = next;
+      cur = matchBack(cur, r.notes).flatMap((n, i) => (n ? [{ ...cur[i], text: typeof n.text === "string" ? n.text : cur[i].text }] : []));
     } catch (err) {
       console.log(`hook ${e.id} after failed: ${err?.message || err}`);
       if (e.failure !== "open") cur = [];
@@ -189,7 +198,8 @@ export async function hookedRpc(entries, principal, wasm, { scopes, body, common
     const list = s.name === "memory_search" ? sc.hits : s.name === "memory_export" ? sc.notes : [sc];
     const notes = await afterNotes(s, principal, s.name, list.map((n) => ({ key: n.key, kind: n.kind, subject: n.subject, text: n.text ?? "" })), client);
     if (notes.length === list.length && notes.every((n, i) => n.text === (list[i].text ?? ""))) continue;
-    const kept = list.filter((n) => notes.some((x) => x.key === n.key)).map((n) => ({ ...n, ...(n.text !== undefined ? { text: notes.find((x) => x.key === n.key).text } : {}) }));
+    const found = matchBack(list.map((n) => ({ key: n.key, text: n.text ?? "" })), notes);
+    const kept = list.flatMap((n, i) => (found[i] ? [{ ...n, ...(n.text !== undefined ? { text: found[i].text } : {}) }] : []));
     if (s.name === "memory_item") {
       if (!kept.length) { replies[replyAt(s.seq)].result = { content: [{ type: "text", text: "No note with that key" }], isError: true }; narrowed = true; continue; }
       r.structuredContent = kept[0];

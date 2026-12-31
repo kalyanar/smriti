@@ -126,7 +126,7 @@ test("docs/CLIENTS.md: the stdio config starts a working server", async () => {
   c.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) + "\n");
   const line = await new Promise((r) => c.stdout.once("data", (d) => r(String(d))));
   assert.equal(cfg.command, "smriti");
-  assert.equal(JSON.parse(line).result.tools.length, 14);
+  assert.equal(JSON.parse(line).result.tools.length, 15);
 });
 test("docs/CLIENTS.md: the HTTP config's url and header work", async () => {
   const cfg = jsonBlocks("CLIENTS.md").find((b) => b.mcpServers?.smriti?.url && b.mcpServers.smriti.headers).mcpServers.smriti;
@@ -137,5 +137,5 @@ test("docs/CLIENTS.md: the HTTP config's url and header work", async () => {
     "content-type": "application/json", accept: "application/json, text/event-stream" };
   const r = await fetch(cfg.url, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
   const text = await r.text();
-  assert.equal(JSON.parse(/^data: (.*)$/m.exec(text)?.[1] ?? text).result.tools.length, 14);
+  assert.equal(JSON.parse(/^data: (.*)$/m.exec(text)?.[1] ?? text).result.tools.length, 15);
 });

@@ -327,10 +327,13 @@ fn narrow_notes(name: &str, v: &mut Value, chain: &mut Chain, st: &mut Run) {
     let text = |e: &Value, k: &str| e[k].as_str().unwrap_or("").to_string();
     let mut out = Output { op: name.into(), notes: list.iter().map(|e| OutNote { key: text(e, "key"), kind: text(e, "kind"), subject: text(e, "subject"), text: text(e, "text") }).collect() };
     chain.after(st, &mut out);
+    let have: Vec<(String, String)> = list.iter().map(|e| (text(e, "key"), text(e, "text"))).collect();
+    let found = match_back(&have.iter().map(|(k, t)| (k.as_str(), t.as_str())).collect::<Vec<_>>(), &out.notes.iter().map(|n| (n.key.as_str(), n.text.as_str())).collect::<Vec<_>>());
     let kept: Vec<Value> = list
         .into_iter()
-        .filter_map(|mut e| {
-            let n = out.notes.iter().find(|n| n.key == text(&e, "key"))?;
+        .zip(found)
+        .filter_map(|(mut e, at)| {
+            let n = &out.notes[at?];
             if e.get("text").is_some() {
                 e["text"] = Value::String(n.text.clone());
             }
@@ -441,11 +444,31 @@ impl Chain<'_> {
     }
 }
 
-/// Keeps in `new` only notes that were in `old` with the same kind and subject, once each.
+/// Keeps in `new` only notes that were in `old` with the same kind and subject, each entry once. One note can have several
+/// entries (its facts, with one key and different texts).
 fn narrow_only(old: &Output, new: &mut Output) {
-    let mut seen = BTreeSet::new();
+    let mut left: Vec<&OutNote> = old.notes.iter().collect();
     new.op = old.op.clone();
-    new.notes.retain(|n| old.notes.iter().any(|o| o.key == n.key && o.kind == n.kind && o.subject == n.subject) && seen.insert(n.key.clone()));
+    new.notes.retain(|n| match left.iter().position(|o| o.key == n.key && o.kind == n.kind && o.subject == n.subject) {
+        Some(i) => { left.swap_remove(i); true }
+        None => false,
+    });
+}
+
+/// For each `(key, text)` in `have`, the entry of `got` (what a hook returned) that stands for it, each used once: the one with
+/// the same text where there is one, else the next with the same key (a redacted text).
+pub fn match_back(have: &[(&str, &str)], got: &[(&str, &str)]) -> Vec<Option<usize>> {
+    let mut used = vec![false; got.len()];
+    let mut out = vec![None; have.len()];
+    for exact in [true, false] {
+        for (i, (key, text)) in have.iter().enumerate() {
+            if out[i].is_some() { continue }
+            if let Some(j) = (0..got.len()).find(|&j| !used[j] && got[j].0 == *key && (!exact || got[j].1 == *text)) {
+                (used[j], out[i]) = (true, Some(j));
+            }
+        }
+    }
+    out
 }
 
 /// What a message would do, without running anything: for every call that reaches its `before`, its position, name, arguments
