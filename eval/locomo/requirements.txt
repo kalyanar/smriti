@@ -1,0 +1,8 @@
+mem0ai==2.2.1
+qdrant-client==1.20.1
+openai
+spacy==3.8.21
+fastembed==0.10.0
+sentence-transformers
+torch
+# then: python -m spacy download en_core_web_sm

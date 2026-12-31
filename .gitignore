@@ -1,2 +1,5 @@
 target/
 __pycache__/
+eval/locomo/out/
+eval/locomo/data/
+node_modules/

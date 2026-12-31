@@ -1,0 +1,69 @@
+{
+ "note": "Measured with development builds before 0.7.1. Token and US$ totals from the metering proxy's ledgers. Answer and judge calls are counted once per question (retried first tries are left out). A verdict cached for an identical answer cost nothing.",
+ "smriti": {
+  "ingest_embeddings_and_query_embeddings": {
+   "calls": 4949,
+   "input_tokens": 675204,
+   "output_tokens": 0,
+   "usd": 0.0081
+  },
+  "ingest_extraction": {
+   "calls": 576,
+   "input_tokens": 1205474,
+   "output_tokens": 455250,
+   "usd": 0.3482
+  },
+  "reader": {
+   "calls": 1540,
+   "input_tokens": 1376136,
+   "output_tokens": 111310,
+   "usd": 0.1933
+  },
+  "judge": {
+   "calls": 1330,
+   "input_tokens": 875042,
+   "output_tokens": 101019,
+   "usd": 0.138
+  }
+ },
+ "mem0_top18": {
+  "ingest_extraction": {
+   "calls": 272,
+   "input_tokens": 3967900,
+   "output_tokens": 157330,
+   "usd": 0.4755
+  },
+  "reader": {
+   "calls": 1540,
+   "input_tokens": 1646157,
+   "output_tokens": 116612,
+   "usd": 0.2229
+  },
+  "judge": {
+   "calls": 1321,
+   "input_tokens": 875432,
+   "output_tokens": 100052,
+   "usd": 0.1376
+  }
+ },
+ "mem0_top10": {
+  "reader": {
+   "calls": 1540,
+   "input_tokens": 1010408,
+   "output_tokens": 111148,
+   "usd": 0.1566
+  },
+  "judge_haiku": {
+   "calls": 1540,
+   "input_tokens": 1002263,
+   "output_tokens": 112582,
+   "usd": 0.1565
+  },
+  "judge_sonnet": {
+   "calls": 1539,
+   "input_tokens": 1001669,
+   "output_tokens": 106494,
+   "usd": 3.0683
+  }
+ }
+}
