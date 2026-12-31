@@ -132,6 +132,14 @@ call is only as good as the model you point it at (a local stub proves the wirin
 ## 5. Erase and export
 
 - **Export**: `memory_export` pages (also `smriti export` writes JSON lines). A page reads at most 200 rows.
+- **Move**: the whole store (every table's rows; the keyword index is made again) as JSON lines in pages. Local: `smriti move-out FILE`,
+  `smriti move-in FILE`. Cloud: `POST /v1/admin/export-store` with `{"table":0,"offset":0}` gives `{"lines":[..],"next":{..}|null}`;
+  `POST /v1/admin/import-store` with `{"lines":[..]}` takes a page (both: owner secret; `?store=NAME` for a named store). Pages go in
+  order into an empty store. Nothing may write to a store while it is moved. Each page imports whole or not at all; after a failed move
+  erase the target and start again. The file holds everything the store knows: keep it private.
+- **Many stores**: a call bearing the static token may name a store with `x-smriti-store` (both hosts); each is its own SQLite.
+- **Cap**: `SMRITI_DAILY_EXTRACTIONS=N` (default off) bounds brain model calls per store per UTC day; past it notes are stored and found,
+  and the cycle waits for the next day.
 - **Erase**: `memory_erase` (and `smriti erase --yes`) drops every memory table. Local then runs `VACUUM` and a WAL
   truncate, with `secure_delete` on so freed pages are zeroed. Cloud then calls `storage.deleteAll()` on the object.
   After it nothing of the notes is readable; the OAuth records are not touched (use `wrangler delete` to remove the

@@ -26,6 +26,14 @@ smriti token  [--db FILE]                                            print the t
 delete notification: SMRITI_DELETE_WEBHOOK_URL (and optionally SMRITI_DELETE_WEBHOOK_SECRET) posts the notes a delete or erase removed (docs/DELETE-WEBHOOK.md)\n\n\
 hooks: a JSON list of built-ins (redact, audit, notify:URL) and remote hooks, from --hooks FILE or $SMRITI_HOOKS (docs/HOOKS.md)\n\n\
 The file defaults to $SMRITI_DB, else ~/.smriti/smriti.db. The token is $SMRITI_TOKEN, else the file <db>.token.\n\n\
+named stores: a `x-smriti-store: NAME` header (a-z, 0-9, _ or -) on a call to `serve` opens a separate store beside the default one
+(<db>.stores/NAME.db), for a front that holds the token; --store NAME does the same for the commands.
+\
+move: smriti move-out FILE (the whole store: notes, facts, history, vectors) and smriti move-in FILE (into an empty store).
+\
+SMRITI_DAILY_EXTRACTIONS=N: at most N brain model calls per store per UTC day; past it notes are stored and extracted later (default off).
+
+\
 models (environment; each role is an OpenAI-compatible endpoint, URL `ollama` for a local Ollama):\n  \
 SMRITI_EMBED_URL / _MODEL / _KEY   search vectors; unset: keyword search only\n  \
 SMRITI_CHAT_URL / _MODEL / _KEY    cited answers, and the brain when it has no model of its own; unset: no answers\n  \
@@ -69,6 +77,8 @@ struct Setup {
     dims_cap: usize,
     /// Read defaults: SMRITI_SEARCH_MODE, SMRITI_ANSWER_MODE, SMRITI_SNIPPET_CHARS, SMRITI_SEARCH_LIMIT, SMRITI_PROMPT_STABLE.
     read: smriti_mcp::cheap::ReadCfg,
+    /// SMRITI_DAILY_EXTRACTIONS: the most brain model calls a store makes per UTC day (`None`: no cap).
+    cap: Option<u32>,
     /// What the embedding model is doing, for /health: off, probing, ready, or unreachable (with the reason).
     embed_state: Mutex<String>,
 }
@@ -118,11 +128,12 @@ impl Setup {
         for w in warnings {
             eprintln!("smriti: {w}");
         }
+        let cap = std::env::var("SMRITI_DAILY_EXTRACTIONS").ok().filter(|v| !v.trim().is_empty()).map(|v| v.trim().parse::<u32>().unwrap_or_else(|_| fail("SMRITI_DAILY_EXTRACTIONS must be a whole number")));
         let rerank = models::Reranker::from_env();
         if rerank.is_some() {
             eprintln!("smriti: reranking on (SMRITI_RERANK)");
         }
-        Setup { rerank, embed, chat, brain_role, dim: dim.into(), floor, brain: std::env::var("SMRITI_BRAIN").map_or(true, |v| v != "off"), cache: std::sync::Arc::new(Mutex::new(smriti_mcp::cheap::QueryCache::new(cache_max))), dims_cap, read, embed_state: Mutex::new(state.to_string()) }
+        Setup { cap, rerank, embed, chat, brain_role, dim: dim.into(), floor, brain: std::env::var("SMRITI_BRAIN").map_or(true, |v| v != "off"), cache: std::sync::Arc::new(Mutex::new(smriti_mcp::cheap::QueryCache::new(cache_max))), dims_cap, read, embed_state: Mutex::new(state.to_string()) }
     }
     /// Asks the embedding model once for the width of its vectors. Until it answers, calls are keyword-only.
     fn probe(&self) -> bool {
@@ -182,7 +193,10 @@ fn start_notify(db_path: &Path) {
 }
 /// Hands the events for what a call deleted to the notifier (it returns at once).
 fn notify(after: &smriti_mcp::After) {
-    if let Some(w) = NOTIFY.get()
+    notify_to(NOTIFY.get(), after)
+}
+fn notify_to(to: Option<&webhook::Webhook>, after: &smriti_mcp::After) {
+    if let Some(w) = to
         && (!after.deleted.is_empty() || !after.updated.is_empty())
     {
         w.send(smriti_mcp::webhook::events_of(after, &Host));
@@ -282,6 +296,8 @@ struct Req {
     client: Option<String>,
     close: bool,
     body: Vec<u8>,
+    /// `x-smriti-store`: which of the server's stores the call is for (the default one when absent).
+    store: Option<String>,
 }
 
 /// A caller's self-chosen label: 1 to 128 printable characters, else none.
@@ -316,7 +332,7 @@ fn read_request(stream: &mut std::net::TcpStream, pending: &mut Vec<u8>, client_
     let first = lines.next().unwrap_or("");
     let mut parts = first.split(' ');
     let (method, target) = (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string());
-    let mut req = Req { method, path: target.split('?').next().unwrap_or("").to_string(), origin: None, bearer: None, client: None, close: first.ends_with("HTTP/1.0"), body: vec![] };
+    let mut req = Req { method, path: target.split('?').next().unwrap_or("").to_string(), origin: None, bearer: None, client: None, close: first.ends_with("HTTP/1.0"), body: vec![], store: None };
     let (mut length, mut expect) = (0usize, false);
     for l in lines {
         let Some((k, v)) = l.split_once(':') else { continue };
@@ -329,6 +345,7 @@ fn read_request(stream: &mut std::net::TcpStream, pending: &mut Vec<u8>, client_
         match k.as_str() {
             "content-length" => length = v.parse().map_err(|_| bad("bad content-length"))?,
             "origin" => req.origin = Some(v.to_string()),
+            STORE_HEADER => req.store = Some(v.to_string()),
             "authorization" => req.bearer = v.strip_prefix("Bearer ").map(str::to_string),
             "connection" => req.close |= v.eq_ignore_ascii_case("close"),
             "expect" => expect = v.eq_ignore_ascii_case("100-continue"),
@@ -366,11 +383,12 @@ fn respond(stream: &mut std::net::TcpStream, status: u16, body: &str, extra: &st
 }
 
 /// One message through the hook list (a fresh set of hooks per request), or straight through `handle` when there is none.
-fn run_message(db: &mut Native, setup: &Setup, specs: &[hookcfg::Spec], principal: &str, client: &str, text: &str) -> ((Option<String>, smriti_mcp::After), f64) {
+#[allow(clippy::too_many_arguments)]
+fn run_message(db: &mut Native, setup: &Setup, specs: &[hookcfg::Spec], store: &str, principal: &str, client: &str, text: &str) -> ((Option<String>, smriti_mcp::After), f64) {
     if specs.is_empty() {
         return setup.with(|m| handle(db, &Host, Scopes::ALL, text, m));
     }
-    let mut boxed = hookcfg::instantiate(specs);
+    let mut boxed = hookcfg::instantiate_for(specs, store);
     let mut chain = Chain::new(principal).with_client(client);
     for h in boxed.iter_mut() {
         chain.push(&mut **h);
@@ -387,6 +405,81 @@ struct Hooked<'a> {
 }
 
 const DEFAULT_CLIENT_HEADER: &str = "x-smriti-client";
+const STORE_HEADER: &str = "x-smriti-store";
+const DEFAULT_STORE: &str = "owner";
+
+/// 1 to 64 characters of a-z, 0-9, _ or -, not starting with _ or - (the rule of the Cloudflare host, so no name leaves the folder).
+fn store_name(name: &str) -> Result<&str, String> {
+    let ok = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    let b = name.as_bytes();
+    if b.first().is_some_and(|c| ok(*c)) && b.len() <= 64 && b.iter().all(|c| ok(*c) || *c == b'_' || *c == b'-') {
+        Ok(name)
+    } else {
+        Err(format!("{STORE_HEADER} must be 1 to 64 characters of a-z, 0-9, _ or -"))
+    }
+}
+/// The file of a named store: `<db>.stores/<name>.db`, apart from the default store whatever the name.
+fn store_path(db: &Path, name: &str) -> PathBuf {
+    let mut dir = db.as_os_str().to_owned();
+    dir.push(".stores");
+    PathBuf::from(dir).join(format!("{name}.db"))
+}
+
+/// One open store: its connection, its background task's flags and its delete notifier.
+struct Store {
+    name: String,
+    db: Mutex<Native>,
+    jobs: Jobs,
+    /// A named store's own notifier (its outbox is in its own file); the default store uses [`NOTIFY`].
+    notify: Option<webhook::Webhook>,
+}
+
+/// The stores a server holds. One is opened (with its background task) at its first call, or at start when its file exists,
+/// so that a queued cycle goes on after a restart.
+struct Stores {
+    path: PathBuf,
+    setup: Arc<Setup>,
+    open: Mutex<std::collections::BTreeMap<String, Arc<Store>>>,
+}
+impl Stores {
+    /// `name` was checked by [`store_name`]; `None` is the default store.
+    fn get(&self, name: Option<&str>) -> Arc<Store> {
+        let key = name.map_or_else(String::new, str::to_string);
+        let mut all = self.open.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(s) = all.get(&key) {
+            return s.clone();
+        }
+        let path = name.map_or_else(|| self.path.clone(), |n| store_path(&self.path, n));
+        let label = name.unwrap_or(DEFAULT_STORE).to_string();
+        let db = Mutex::new(open(&path));
+        let own = name.and_then(|n| {
+            let cfg = webhook::Config::from_env().ok().flatten()?;
+            let cfg = webhook::Config { url: cfg.url.replace("{store}", n), ..cfg };
+            let path = path.clone();
+            Some(webhook::Webhook::start(cfg, move || open(&path)))
+        });
+        let store = Arc::new(Store { name: label, db, jobs: Jobs::default(), notify: own });
+        all.insert(key, store.clone());
+        // Its one background task: it sleeps until something queues work (no timer), then drains the queue in batches.
+        store.jobs.kick_brain(); // a cycle left queued by an earlier run
+        if self.setup.dim() > 0 {
+            store.jobs.kick();
+        }
+        let (s, setup) = (store.clone(), self.setup.clone());
+        std::thread::spawn(move || background(&s, &setup));
+        store
+    }
+    /// The named stores that have a file.
+    fn named(&self) -> Vec<String> {
+        let mut dir = self.path.as_os_str().to_owned();
+        dir.push(".stores");
+        let files = std::fs::read_dir(PathBuf::from(dir)).into_iter().flatten().flatten();
+        files.filter_map(|f| f.file_name().to_str()?.strip_suffix(".db").and_then(|n| store_name(n).ok()).map(str::to_string)).collect()
+    }
+    fn all(&self) -> Vec<Arc<Store>> {
+        self.open.lock().unwrap_or_else(|p| p.into_inner()).values().cloned().collect()
+    }
+}
 
 /// A header name for a setting: an RFC 7230 token, compared case-insensitively (returned lowercase), and not one the server or HTTP
 /// itself uses (authorization, host, cookie, content-*, and the connection-level ones).
@@ -396,7 +489,7 @@ fn header_name(name: &str) -> Result<String, String> {
     if n.is_empty() || n.len() > 64 || !n.chars().all(|c| c.is_ascii_alphanumeric() || TCHAR.contains(c)) {
         return Err(format!("{name:?} is not a valid header name (letters, digits and !#$%&'*+-.^_`|~, at most 64)"));
     }
-    const STANDARD: [&str; 12] = ["authorization", "host", "cookie", "set-cookie", "origin", "connection", "transfer-encoding", "expect", "upgrade", "te", "trailer", "www-authenticate"];
+    const STANDARD: [&str; 13] = ["authorization", STORE_HEADER, "host", "cookie", "set-cookie", "origin", "connection", "transfer-encoding", "expect", "upgrade", "te", "trailer", "www-authenticate"];
     if n.starts_with("content-") || STANDARD.contains(&n.as_str()) {
         return Err(format!("{n} is a standard header and cannot carry the client label"));
     }
@@ -416,7 +509,8 @@ mod header_tests {
     }
 }
 
-fn serve_connection(mut stream: std::net::TcpStream, db: &Mutex<Native>, setup: &Setup, jobs: &Jobs, token: &str, allow_remote: bool, hooked: Hooked<'_>) -> std::io::Result<()> {
+fn serve_connection(mut stream: std::net::TcpStream, stores: &Stores, token: &str, allow_remote: bool, hooked: Hooked<'_>) -> std::io::Result<()> {
+    let setup = &*stores.setup;
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(std::time::Duration::from_secs(120)))?;
     let mut pending = Vec::new();
@@ -438,7 +532,8 @@ fn serve_connection(mut stream: std::net::TcpStream, db: &Mutex<Native>, setup: 
                 (401, "{}".into())
             } else {
                 let parsed: Option<serde_json::Value> = std::str::from_utf8(&req.body).ok().and_then(|t| serde_json::from_str(t).ok());
-                let mut d = db.lock().unwrap_or_else(|p| p.into_inner());
+                let store = stores.get(None);
+                let mut d = store.db.lock().unwrap_or_else(|p| p.into_inner());
                 let done = parsed.as_ref().and_then(|v| v["statements"].as_array()).map(|list| {
                     use smriti_memory::Db as _;
                     list.iter().filter_map(|x| x.as_str()).try_for_each(|q| d.exec(q, &[]).map(|_| ())).and_then(|()| smriti_mcp::create(&mut *d))
@@ -462,21 +557,26 @@ fn serve_connection(mut stream: std::net::TcpStream, db: &Mutex<Native>, setup: 
         } else {
             match std::str::from_utf8(&req.body) {
                 Err(_) => (400, "{\"error\":\"not text\"}".into()),
+                Ok(_) if req.store.as_deref().is_some_and(|n| store_name(n).is_err()) => {
+                    (400, serde_json::json!({"error": format!("{STORE_HEADER} must be 1 to 64 characters of a-z, 0-9, _ or -")}).to_string())
+                }
                 Ok(text) => {
-                    let mut db = db.lock().unwrap_or_else(|p| p.into_inner());
-                    let ((reply, after), embed_ms) = run_message(&mut db, setup, hooked.specs, hooked.principal, req.client.as_deref().unwrap_or(""), text);
+                    // The token was checked above, so the caller is trusted to name the store.
+                    let store = stores.get(req.store.as_deref());
+                    let mut db = store.db.lock().unwrap_or_else(|p| p.into_inner());
+                    let ((reply, after), embed_ms) = run_message(&mut db, setup, hooked.specs, &store.name, hooked.principal, req.client.as_deref().unwrap_or(""), text);
                     embed_spent = embed_ms;
                     if after.brain {
-                        jobs.kick_brain();
+                        store.jobs.kick_brain();
                     }
                     if after.backfill || (after.wrote && setup.embed.is_some() && setup.dim() == 0) {
-                        jobs.kick();
+                        store.jobs.kick();
                     }
                     if after.erased {
                         after_erase(&mut db);
                     }
                     after_forget(&mut db, setup, &after);
-                    notify(&after);
+                    notify_to(store.notify.as_ref().or_else(|| NOTIFY.get()), &after);
                     match reply {
                         Some(r) => (200, r),
                         None => (202, String::new()),
@@ -508,6 +608,12 @@ impl Jobs {
         self.flag.lock().unwrap_or_else(|p| p.into_inner()).1 = true;
         self.cv.notify_one();
     }
+    /// Sleeps for `most`, or until a new note queues the cycle.
+    fn wait(&self, most: std::time::Duration) {
+        let f = self.flag.lock().unwrap_or_else(|p| p.into_inner());
+        let (mut f, _) = self.cv.wait_timeout_while(f, most, |f| !f.1).unwrap_or_else(|p| p.into_inner());
+        f.1 = false;
+    }
 }
 
 /// The brain's cycle (SPEC-DEPLOY 4a): bounded steps, the store lock held for one step only, until nothing is queued. The
@@ -516,7 +622,7 @@ impl Jobs {
 /// Model units one pass sends together (the Cloudflare host sends 6; a local model is one machine, so fewer).
 const BRAIN_PARALLEL: usize = 4;
 
-fn brain_cycle(db: &Mutex<Native>, setup: &Setup) {
+fn brain_cycle(db: &Mutex<Native>, setup: &Setup, jobs: &Jobs) {
     let chat = setup.brain_role.as_ref();
     let model = chat.map(|r| r.model.as_str());
     // Until the cycle is done, like the cloud chain: a unit that fails waits out its own retry delay below, and an error ends the pass.
@@ -525,7 +631,7 @@ fn brain_cycle(db: &Mutex<Native>, setup: &Setup) {
         if let (Some(role), Some(m)) = (chat, model) {
             // Units of model work (facts, takes, judged pairs): up to BRAIN_PARALLEL consecutive ones of a phase go to the model together
             // (as on the Cloudflare host), the store lock is not held across the calls, and the replies are applied in order.
-            let ask = { let mut d = db.lock().unwrap_or_else(|p| p.into_inner()); smriti_mcp::brain_asks(&mut *d, now, m, BRAIN_PARALLEL) };
+            let ask = { let mut d = db.lock().unwrap_or_else(|p| p.into_inner()); smriti_mcp::brain_asks_capped(&mut *d, now, m, BRAIN_PARALLEL, setup.cap) };
             match ask {
                 Ok(units) if !units.is_empty() => {
                     let replies: Vec<Option<String>> = std::thread::scope(|sc| {
@@ -547,12 +653,13 @@ fn brain_cycle(db: &Mutex<Native>, setup: &Setup) {
                 Err(e) => return eprintln!("smriti: the brain's cycle stopped ({e}); it starts again on the next write"),
             }
         }
-        let next = { let mut d = db.lock().unwrap_or_else(|p| p.into_inner()); smriti_mcp::brain_step(&mut *d, now, model) };
+        let next = { let mut d = db.lock().unwrap_or_else(|p| p.into_inner()); smriti_mcp::brain_step_capped(&mut *d, now, model, setup.cap) };
         match next {
             Ok(None) => return,
             Ok(Some(0)) => continue,
             // A failed model unit waits for its retry: the only timer there is, and only while a unit is queued.
-            Ok(Some(t)) => std::thread::sleep(std::time::Duration::from_millis(((t - now).max(0) as u64).min(600_000))),
+            // A new note ends the wait: a store held back by the daily cap still gets its rule phases at once.
+            Ok(Some(t)) => jobs.wait(std::time::Duration::from_millis(((t - now).max(0) as u64).min(600_000))),
             Err(e) => return eprintln!("smriti: the brain's cycle stopped ({e}); it starts again on the next write"),
         }
     }
@@ -561,8 +668,9 @@ fn brain_cycle(db: &Mutex<Native>, setup: &Setup) {
 /// The embedding backfill (SPEC-DEPLOY 4): embeds notes that lack a vector, 20 at a time, model calls outside the
 /// store lock. A failing model backs off (2 s doubling to 5 min) and the job gives up after 8 tries; the next write
 /// that finds a model failing, or a restart, starts it again.
-fn background(db: &Mutex<Native>, setup: &Setup, jobs: &Jobs) {
+fn background(store: &Store, setup: &Setup) {
     use std::sync::atomic::Ordering;
+    let (db, jobs) = (&store.db, &store.jobs);
     loop {
         let (want_embed, want_brain);
         {
@@ -574,7 +682,7 @@ fn background(db: &Mutex<Native>, setup: &Setup, jobs: &Jobs) {
             *f = (false, false);
         }
         if want_brain && setup.brain {
-            brain_cycle(db, setup);
+            brain_cycle(db, setup, jobs);
         }
         if !(want_embed || want_brain) {
             continue;
@@ -632,27 +740,26 @@ fn serve(db_path: PathBuf, addr: String, allow_remote: bool, specs: Arc<Vec<hook
         fail("that address is not loopback; add --allow-remote only if you mean to expose your memory to the network");
     }
     let token = Arc::new(token_for(&db_path));
-    let db = Arc::new(Mutex::new(open(&db_path)));
     let setup = Arc::new(Setup::quick());
-    let jobs = Arc::new(Jobs::default());
-    {
-        // The one background task: it sleeps until something queues work (no timer), then drains the queue in batches.
-        let (db, setup, jobs) = (db.clone(), setup.clone(), jobs.clone());
-        jobs.kick_brain(); // a cycle left queued by an earlier run
-        let (setup2, jobs2) = (setup.clone(), jobs.clone());
-        std::thread::spawn(move || background(&db, &setup, &jobs));
-        // The model is probed after the server listens: retried (2 s doubling to 60 s) until it answers, then the embedding job runs
-        // (work left from an earlier run, or a changed model).
-        if setup2.embed.is_some() {
-            std::thread::spawn(move || {
-                let mut wait = 2;
-                while !setup2.probe() {
-                    std::thread::sleep(std::time::Duration::from_secs(wait));
-                    wait = (wait * 2).min(60);
-                }
-                jobs2.kick();
-            });
-        }
+    let stores = Arc::new(Stores { path: db_path.clone(), setup: setup.clone(), open: Default::default() });
+    stores.get(None);
+    for name in stores.named() {
+        stores.get(Some(&name));
+    }
+    // The model is probed after the server listens: retried (2 s doubling to 60 s) until it answers, then each store's embedding
+    // job runs (work left from an earlier run, or a changed model).
+    if setup.embed.is_some() {
+        let stores = stores.clone();
+        std::thread::spawn(move || {
+            let mut wait = 2;
+            while !stores.setup.probe() {
+                std::thread::sleep(std::time::Duration::from_secs(wait));
+                wait = (wait * 2).min(60);
+            }
+            for s in stores.all() {
+                s.jobs.kick();
+            }
+        });
     }
     let listener = std::net::TcpListener::bind(host).unwrap_or_else(|e| fail(&format!("cannot listen on {addr}: {e}")));
     eprintln!("smriti: serving {} at http://{addr}/mcp", db_path.display());
@@ -665,10 +772,10 @@ fn serve(db_path: PathBuf, addr: String, allow_remote: bool, specs: Arc<Vec<hook
     eprintln!("smriti: bearer token in {} (or $SMRITI_TOKEN)", token_path(&db_path).display());
     eprintln!("smriti: claude mcp add --transport http smriti http://{addr}/mcp --header \"Authorization: Bearer $(cat {})\"", token_path(&db_path).display());
     for stream in listener.incoming().flatten() {
-        let (db, token, setup, jobs, specs, principal) = (db.clone(), token.clone(), setup.clone(), jobs.clone(), specs.clone(), principal.clone());
+        let (stores, token, specs, principal) = (stores.clone(), token.clone(), specs.clone(), principal.clone());
         let client_header = client_header.clone();
         std::thread::spawn(move || {
-            let _ = serve_connection(stream, &db, &setup, &jobs, &token, allow_remote, Hooked { specs: &specs, principal: &principal, client_header: &client_header });
+            let _ = serve_connection(stream, &stores, &token, allow_remote, Hooked { specs: &specs, principal: &principal, client_header: &client_header });
         });
     }
 }
@@ -683,7 +790,7 @@ fn stdio(db_path: PathBuf, specs: Vec<hookcfg::Spec>, principal: String) {
         if line.trim().is_empty() {
             continue;
         }
-        let ((reply, after), _) = run_message(&mut db, &setup, &specs, &principal, "", &line);
+        let ((reply, after), _) = run_message(&mut db, &setup, &specs, DEFAULT_STORE, &principal, "", &line);
         if after.erased {
             after_erase(&mut db);
         }
@@ -717,6 +824,45 @@ fn export(db_path: PathBuf) {
     }
 }
 
+/// The whole store to a file only the owner can read: notes, facts, the history of corrections and the vectors.
+fn move_out(db_path: PathBuf, file: &Path) {
+    let mut db = open(&db_path);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut out = std::io::BufWriter::new(options.open(file).unwrap_or_else(|e| fail(&format!("cannot write {}: {e}", file.display()))));
+    // One read transaction, so the pages are of one moment even beside a running server.
+    db.0.execute_batch("BEGIN").unwrap_or_else(|e| fail(&e.to_string()));
+    let mut at = Some(smriti_mcp::transfer::Cursor::default());
+    let mut lines = 0;
+    while let Some(c) = at {
+        let (page, next) = smriti_mcp::transfer::export_page(&mut db, c, smriti_mcp::transfer::PAGE_BYTES).unwrap_or_else(|e| fail(&e.to_string()));
+        for l in &page {
+            writeln!(out, "{l}").unwrap_or_else(|e| fail(&format!("cannot write {}: {e}", file.display())));
+        }
+        lines += page.len();
+        at = next;
+    }
+    out.flush().unwrap_or_else(|e| fail(&format!("cannot write {}: {e}", file.display())));
+    println!("moved out {} rows to {}", lines.saturating_sub(1), file.display());
+}
+
+/// A `move-out` file into an empty store, all of it or nothing.
+fn move_in(db_path: PathBuf, file: &Path) {
+    let mut db = open(&db_path);
+    let read = std::fs::File::open(file).unwrap_or_else(|e| fail(&format!("cannot read {}: {e}", file.display())));
+    let lines: Vec<String> = std::io::BufReader::new(read).lines().collect::<Result<_, _>>().unwrap_or_else(|e| fail(&format!("cannot read {}: {e}", file.display())));
+    if !lines.first().is_some_and(|l| l.contains(smriti_mcp::transfer::FORMAT)) {
+        fail("that file is not a move-out export");
+    }
+    let rows = smriti_mcp::transfer::import_page(&mut db, &lines).unwrap_or_else(|e| fail(&e.to_string()));
+    println!("moved in {rows} rows from {}", file.display());
+}
+
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let command = if args.is_empty() { String::new() } else { args.remove(0) };
@@ -727,6 +873,7 @@ fn main() {
     let (mut remote, mut yes) = (false, false);
     let (mut file, mut chat_me, mut order) = (None::<PathBuf>, String::new(), None);
     let mut hooks_file = None::<PathBuf>;
+    let mut store = None::<String>;
     let mut principal = None::<String>;
     let mut client_header = None::<String>;
     let mut it = args.into_iter();
@@ -736,13 +883,14 @@ fn main() {
             "--addr" => addr = it.next().unwrap_or_else(|| fail("--addr needs host:port")),
             "--allow-remote" => remote = true,
             "--yes" => yes = true,
+            "--store" => store = Some(it.next().unwrap_or_else(|| fail("--store needs a name"))),
             "--hooks" => hooks_file = Some(PathBuf::from(it.next().unwrap_or_else(|| fail("--hooks needs a file")))),
             "--principal" => principal = Some(it.next().unwrap_or_else(|| fail("--principal needs a name"))),
             "--client-header" => client_header = Some(it.next().unwrap_or_else(|| fail("--client-header needs a header name"))),
             "--chat" => chat_me = it.next().unwrap_or_else(|| fail("--chat needs the name you go by in the chat")),
             "--day-first" => order = Some(smriti_mcp::import::DateOrder::Dmy),
             "--month-first" => order = Some(smriti_mcp::import::DateOrder::Mdy),
-            f if command == "import" && !f.starts_with("--") && file.is_none() => file = Some(PathBuf::from(f)),
+            f if matches!(command.as_str(), "import" | "move-out" | "move-in") && !f.starts_with("--") && file.is_none() => file = Some(PathBuf::from(f)),
             // Ollama on this machine, for both roles, unless the person set them: the models the docs name.
             "--ollama" => {
                 for (k, v) in [("SMRITI_EMBED_URL", "ollama"), ("SMRITI_EMBED_MODEL", "qwen3-embedding:0.6b"), ("SMRITI_CHAT_URL", "ollama"), ("SMRITI_CHAT_MODEL", "qwen3:1.7b")] {
@@ -754,6 +902,12 @@ fn main() {
             }
             _ => fail(&format!("unknown argument {a}\n\n{USAGE}")),
         }
+    }
+    if let Some(name) = &store {
+        if command == "serve" {
+            fail("serve holds every store: name one per call with the x-smriti-store header");
+        }
+        db = store_path(&db, store_name(name).unwrap_or_else(|e| fail(&e)));
     }
     let specs = if matches!(command.as_str(), "serve" | "stdio") { hookcfg::load(hooks_file.as_deref()).unwrap_or_else(|e| fail(&e)) } else { Vec::new() };
     let client_header = if command == "serve" { header_name(&client_header.or_else(|| std::env::var("SMRITI_CLIENT_HEADER").ok()).filter(|v| !v.trim().is_empty()).unwrap_or_else(|| DEFAULT_CLIENT_HEADER.into())).unwrap_or_else(|e| fail(&format!("--client-header: {e}"))) } else { DEFAULT_CLIENT_HEADER.to_string() };
@@ -777,6 +931,8 @@ fn main() {
             let people = if r.people > 0 { format!(", {} people to confirm", r.people) } else { String::new() };
             println!("imported {} from {}: {} found, {} added, {} skipped{people}", r.format, file.display(), r.found, r.added, r.skipped);
         }
+        "move-out" => move_out(db, &file.unwrap_or_else(|| fail("move-out needs a file: smriti move-out FILE"))),
+        "move-in" => move_in(db, &file.unwrap_or_else(|| fail("move-in needs a file: smriti move-in FILE"))),
         "reembed" => {
             let setup = Setup::from_env();
             let mut d = open(&db);

@@ -107,6 +107,11 @@ fn entry(i: usize, c: &Value) -> Result<Spec, String> {
 
 /// A fresh set of hooks for one request, in list order. The caller puts them in a `Chain`.
 pub fn instantiate(specs: &[Spec]) -> Vec<Box<dyn Hook>> {
+    instantiate_for(specs, "owner")
+}
+
+/// [`instantiate`] for one store of a server that holds many: `{store}` in a hook's url becomes the store's name, as on Cloudflare.
+pub fn instantiate_for(specs: &[Spec], store: &str) -> Vec<Box<dyn Hook>> {
     specs
         .iter()
         .map(|s| -> Box<dyn Hook> {
@@ -114,8 +119,12 @@ pub fn instantiate(specs: &[Spec]) -> Vec<Box<dyn Hook>> {
                 Spec::Redact => Box::new(RedactWrites),
                 Spec::Audit => Box::new(AuditRows),
                 Spec::Notify(url) => {
+                    let url = &url.replace("{store}", store);
                     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(5))).build().into();
                     Box::new(NotifyOnRemember::new(url, move |u, ev| agent.post(u).header("content-type", "application/json").send(ev.to_string().as_bytes()).map(|_| ()).map_err(|e| e.to_string())))
+                }
+                Spec::Hook(r) if r.base.contains("{store}") => {
+                    Box::new(HttpHook(Arc::new(Remote { id: r.id.clone(), base: r.base.replace("{store}", store), ops: r.ops.clone(), failure: r.failure, token: r.token.clone(), agent: r.agent.clone() })))
                 }
                 Spec::Hook(r) => Box::new(HttpHook(r.clone())),
             }

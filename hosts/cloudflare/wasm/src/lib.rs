@@ -111,6 +111,11 @@ fn read_cfg(request: &Value) -> smriti_mcp::cheap::ReadCfg {
     smriti_mcp::cheap::ReadCfg::from_lookup(&|k| request["read"][k].as_str().map(str::to_string)).0
 }
 
+/// The host's daily cap on extraction calls (`SMRITI_DAILY_EXTRACTIONS`; absent: none).
+fn cap_of(request: &Value) -> Option<u32> {
+    request["cap"].as_u64().map(|n| n.min(u64::from(u32::MAX)) as u32)
+}
+
 /// The reranker's scores the shell fetched for this message (`rerank`: `[[text, score], ..]`).
 fn rerank_of(request: &Value) -> Option<PrecomputedRerank> {
     request["rerank"].as_array().map(|a| PrecomputedRerank(a.iter().filter_map(|p| Some((p[0].as_str()?.to_string(), p[1].as_f64()? as f32))).collect()))
@@ -259,13 +264,24 @@ fn job(op: &str, request: &Value) -> Value {
         match op {
             // The brain's cycle, one bounded step (`model`: the chat model's id, when one is set): `{"next":null|0|ms}` (null: nothing is
             // queued, the shell sets no timer; 0: call again now; ms: the retry of a failed model unit is due then).
-            "brain_step" => Ok(json!({"next":smriti_mcp::brain_step(db, Host.now_ms(), request["model"].as_str())?})),
+            "brain_step" => Ok(json!({"next":smriti_mcp::brain_step_capped(db, Host.now_ms(), request["model"].as_str(), cap_of(request))?})),
             // The next unit of model work as chat messages, or null. The shell makes the (async) call and answers with `brain_answer`.
-            "brain_ask" => Ok(json!({"messages":smriti_mcp::brain_ask(db, Host.now_ms(), request["model"].as_str().unwrap_or(""))?})),
-            "brain_asks" => Ok(json!({"asks":smriti_mcp::brain_asks(db, Host.now_ms(), request["model"].as_str().unwrap_or(""), request["most"].as_u64().unwrap_or(1).clamp(1, 12) as usize)?})),
+                        "brain_ask" => Ok(json!({"messages":smriti_mcp::brain_ask(db, Host.now_ms(), request["model"].as_str().unwrap_or(""))?})),
+            "brain_asks" => Ok(json!({"asks":smriti_mcp::brain_asks_capped(db, Host.now_ms(), request["model"].as_str().unwrap_or(""), request["most"].as_u64().unwrap_or(1).clamp(1, 12) as usize, cap_of(request))?})),
             "brain_answer" => Ok(json!({"written":smriti_mcp::brain_answer_with(db, Host.now_ms(), request["model"].as_str().unwrap_or(""), request["reply"].as_str(), request["ops"].as_str())?})),
             // The cycle's job row as counts and a short state (never a message): for the host's log.
-            "brain_state" => Ok(json!({"job":smriti_mcp::brain_state(db)?})),
+            "brain_state" => Ok(json!({"job":smriti_mcp::brain_state_capped(db, Host.now_ms(), cap_of(request))?})),
+            // Move a whole store (notes, facts, history, vectors), a page at a time: `{"op":"export_page","table":0,"offset":0}`
+            // -> `{"lines":[..],"next":{"table","offset"}|null}`; `{"op":"import_page","lines":[..]}` into an empty store.
+            "export_page" => {
+                let at = smriti_mcp::transfer::Cursor { table: request["table"].as_u64().unwrap_or(0) as usize, offset: request["offset"].as_i64().unwrap_or(0).max(0) };
+                let (lines, next) = smriti_mcp::transfer::export_page(db, at, smriti_mcp::transfer::PAGE_BYTES)?;
+                Ok(json!({"lines":lines,"next":next.map(|c| json!({"table":c.table,"offset":c.offset}))}))
+            }
+            "import_page" => {
+                let lines: Vec<&str> = request["lines"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                Ok(json!({"rows":smriti_mcp::transfer::import_page(db, &lines)?}))
+            }
             // The fields that turn the chat model's thinking off, from the one shared table.
             "chat_extras" => Ok(json!({"extras":smriti_mcp::chat_extras(request["model"].as_str().unwrap_or(""))})),
             "reconcile" => Ok(json!({"reset":smriti_mcp::reconcile(db, request["model"].as_str().unwrap_or(""), dim)?})),

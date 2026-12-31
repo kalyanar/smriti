@@ -222,6 +222,9 @@ async function sendChat(env, messages, maxTokens, extras, role) {
 }
 
 // ---- the person's store: wasm over this object's SQLite ---------------------------------------------------------------
+/// SMRITI_DAILY_EXTRACTIONS: the most brain model calls a store makes per UTC day. Unset: no cap.
+const capVars = (env) => { const n = intVar(env.SMRITI_DAILY_EXTRACTIONS, 0, 1000000000, null); return n === null ? {} : { cap: n }; };
+
 class RollBack extends Error {}
 export class SmritiStore extends DurableObject {
   constructor(ctx, env) {
@@ -345,6 +348,16 @@ export class SmritiStore extends DurableObject {
     }
     return { body: out.body, embedMs };
   }
+  /// Maintenance (the owner secret, /v1/admin/export-store and import-store): one page of a whole-store move.
+  async move(op, request) {
+    const out = await this.#wasm({ ...request, op });
+    if (out.err) return { error: out.err };
+    if (op === "import_page") {
+      this.memo.clear(); queryCache.clear();
+      await this.#arm(2000); // vectors of another model are embedded again; a queued cycle goes on
+    }
+    return out;
+  }
   /// Maintenance (the owner secret, /v1/admin/erase-store): the whole store goes (as `memory_erase` does).
   async wipe(store = "") {
     this.relay.setStore(store);
@@ -381,7 +394,9 @@ export class SmritiStore extends DurableObject {
     // Proof only (SMRITI_SIM_PROD_ALARM, set by parity.sh): the deployed host reports the running alarm from getAlarm() inside the
     // handler, so a re-arm that checks first is skipped there. The local workerd does not, which hid that bug; this makes it show.
     if (this.env.SMRITI_SIM_PROD_ALARM && this.inAlarm) return;
-    if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + ms);
+    // An alarm set far ahead (a store held back by its daily cap waits for the next day) does not delay new work.
+    const set = await this.ctx.storage.getAlarm();
+    if (set === null || (this.env.SMRITI_DAILY_EXTRACTIONS && set > Date.now() + ms + 600000)) await this.ctx.storage.setAlarm(Date.now() + ms);
   }
   /// The backfill job: embeds up to 20 notes that lack a vector, then sets itself again only if work remains. With
   /// nothing queued there is no alarm, so an idle store is never woken.
@@ -396,7 +411,7 @@ export class SmritiStore extends DurableObject {
       let r = { next: null };
       // Up to BRAIN_PARALLEL units of one phase go to the model together (a unit is one batch of messages; the replies are applied
       // in order, each to the unit that is next at that point), so a long import is not one model call after another.
-      const asks = model ? await this.#wasm({ op: "brain_asks", model, most: BRAIN_PARALLEL }) : { asks: [] };
+      const asks = model ? await this.#wasm({ op: "brain_asks", model, most: BRAIN_PARALLEL, ...capVars(this.env) }) : { asks: [] };
       if (asks.err) console.log(`alarm: brain ask failed: ${asks.err}`);
       if (asks.asks?.length) { // units of model work: the calls are async, the store is not held across them
         const t0 = Date.now();
@@ -409,11 +424,11 @@ export class SmritiStore extends DurableObject {
         }
         r = { next: 0 };
       } else {
-        r = await this.#wasm({ op: "brain_step", ...(model ? { model } : {}) });
+        r = await this.#wasm({ op: "brain_step", ...(model ? { model } : {}), ...capVars(this.env) });
         if (r.err) { console.log(`alarm: brain step failed: ${r.err}`); r = { next: null }; }
       }
       next = r.next;
-      console.log(`alarm: brain (next ${next}) job ${JSON.stringify((await this.#wasm({ op: "brain_state" })).job)}`);
+      console.log(`alarm: brain (next ${next}) job ${JSON.stringify((await this.#wasm({ op: "brain_state", ...capVars(this.env) })).job)}`);
     }
     await this.#backfill();
     // Inside the handler this call replaces the alarm that is running; checking `getAlarm()` first (as `#arm` does for a request)
@@ -659,6 +674,19 @@ export default {
         const s = named ? storeOf(new Headers({ [STORE_HEADER]: named }), true) : storeOf(new Headers(), false);
         if (s.error) return json({ error: s.error }, 400);
         return json(await env.STORE.get(env.STORE.idFromName(s.name)).wipe(s.store));
+      }
+      if (url.pathname === "/v1/admin/export-store" || url.pathname === "/v1/admin/import-store") {
+        // Move a whole store out of or into this deployment, a page per request (the owner secret only, as for erase-store).
+        const bearer = (request.headers.get("authorization") || "").match(/^Bearer (\S{1,4096})$/)?.[1];
+        if (request.method !== "POST" || !bearer || !env.SMRITI_OWNER_SECRET || !(await same(bearer, env.SMRITI_OWNER_SECRET))) return new Response("{}", { status: 401 });
+        const named = url.searchParams.get("store");
+        const s = named ? storeOf(new Headers({ [STORE_HEADER]: named }), true) : storeOf(new Headers(), false);
+        if (s.error) return json({ error: s.error }, 400);
+        const ask = await request.json().catch(() => null);
+        if (!ask) return json({ error: "a JSON body is required" }, 400);
+        const out = await env.STORE.get(env.STORE.idFromName(s.name)).move(url.pathname.endsWith("export-store") ? "export_page" : "import_page",
+          url.pathname.endsWith("export-store") ? { table: ask.table ?? 0, offset: ask.offset ?? 0 } : { lines: ask.lines });
+        return json(out, out.error ? 400 : 200);
       }
       if (url.pathname === "/__test/sql" && env.SMRITI_TEST_OPS === "1") {
         // Proofs only (SMRITI_TEST_OPS=1, set by parity.sh): see the local host's route of the same name.

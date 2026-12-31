@@ -11,6 +11,7 @@ pub mod cheap;
 mod facts;
 pub mod hooks;
 pub mod model_hook;
+pub mod transfer;
 pub mod webhook;
 use access::{Access, Gate, Target};
 use hooks::{Chain, Op, OwnedTarget, Run};
@@ -164,6 +165,61 @@ pub fn brain_ask(db: &mut dyn Db, now_ms: i64, model: &str) -> Result<Option<Val
 pub fn brain_asks(db: &mut dyn Db, now_ms: i64, model: &str, most: usize) -> Result<Vec<Value>, MemoryError> {
     Ok(own::next_asks(db, OWNER, now_ms, model, most)?.into_iter().map(|a| json!([{"role":"system","content":a.system},{"role":"user","content":a.user}])).collect())
 }
+/// The day's extraction count in the store: `utc day/calls made`.
+const CAP_KEY: &str = "extract_day";
+const DAY_MS: i64 = 86_400_000;
+
+/// Extraction model calls made in this store in `now_ms`'s UTC day, under a daily cap (`SMRITI_DAILY_EXTRACTIONS`).
+pub fn extractions_today(db: &mut dyn Db, now_ms: i64) -> Result<u32, MemoryError> {
+    let rows = db.query("SELECT v FROM smriti_mem_meta WHERE k = ?", &[CAP_KEY.into()])?;
+    let kept = rows.first().and_then(|r| r.first()).and_then(Sql::text).and_then(|v| v.split_once('/'));
+    Ok(kept.filter(|(day, _)| day.parse() == Ok(now_ms.div_euclid(DAY_MS))).and_then(|(_, n)| n.parse().ok()).unwrap_or(0))
+}
+
+/// [`brain_asks`] under a daily cap: at most what is left of `cap` model calls this UTC day, counted per store as they are handed
+/// out (`None`: no cap, nothing is counted). Over the cap nothing is handed out; notes are stored and found as before, and their
+/// extraction waits for a later day (see [`brain_step_capped`]).
+pub fn brain_asks_capped(db: &mut dyn Db, now_ms: i64, model: &str, most: usize, cap: Option<u32>) -> Result<Vec<Value>, MemoryError> {
+    let Some(cap) = cap else { return brain_asks(db, now_ms, model, most) };
+    let used = extractions_today(db, now_ms)?;
+    let left = (cap.saturating_sub(used) as usize).min(most);
+    if left == 0 {
+        return Ok(Vec::new());
+    }
+    let asks = brain_asks(db, now_ms, model, left)?;
+    if !asks.is_empty() {
+        let v = format!("{}/{}", now_ms.div_euclid(DAY_MS), used.saturating_add(asks.len() as u32));
+        db.exec("INSERT INTO smriti_mem_meta(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v", &[CAP_KEY.into(), v.as_str().into()])?;
+    }
+    Ok(asks)
+}
+
+/// [`brain_step`] under a daily cap: once the rule phases reach model work that the cap holds back, the cycle stays queued and
+/// is due again at the next UTC day (that is the flag: see `deferred` in [`brain_state_capped`]). A new note wakes the rule
+/// phases at once; only the model's part waits.
+pub fn brain_step_capped(db: &mut dyn Db, now_ms: i64, model: Option<&str>, cap: Option<u32>) -> Result<Option<i64>, MemoryError> {
+    let next = brain_step(db, now_ms, model)?;
+    let (Some(cap), Some(m)) = (cap, model) else { return Ok(next) };
+    let held = extractions_today(db, now_ms)? >= cap && brain::enrich::get(db)?.is_some_and(|j| j.open() && j.phase == "model") && brain::ask::due(db, now_ms, m)?;
+    if !held {
+        return Ok(next);
+    }
+    let tomorrow = (now_ms.div_euclid(DAY_MS) + 1) * DAY_MS;
+    db.exec("UPDATE smr_enrich_job SET next_ms = ?1 WHERE id = 1", &[tomorrow.into()])?;
+    Ok(Some(tomorrow))
+}
+
+/// [`brain_state`] with the day's count and whether extraction is held back by the cap.
+pub fn brain_state_capped(db: &mut dyn Db, now_ms: i64, cap: Option<u32>) -> Result<Value, MemoryError> {
+    let mut v = brain_state(db)?;
+    if let (Some(cap), true) = (cap, v.is_object()) {
+        let used = extractions_today(db, now_ms)?;
+        v["extractions_today"] = used.into();
+        v["deferred"] = (used >= cap && v["state"] == "queued" && v["phase"] == "model").into();
+    }
+    Ok(v)
+}
+
 /// Applies the model's reply (`None`: the call failed, so the unit is delayed and asked again) to the unit [`brain_ask`] gave:
 /// the unit is found again from the same cursor, so nothing is held between the two calls. Returns rows written.
 pub fn brain_answer(db: &mut dyn Db, now_ms: i64, model: &str, reply: Option<&str>) -> Result<i64, MemoryError> {

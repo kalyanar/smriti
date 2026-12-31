@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- **Move a whole store**: notes, facts, the history of corrections and the stored vectors, as JSON lines in pages. `smriti move-out FILE`
+  and `smriti move-in FILE` (into an empty store); on Cloudflare `POST /v1/admin/export-store` and `/v1/admin/import-store` with the
+  owner secret. Vectors are kept and embedded again only if the new host's embedding model or width differs.
+- **Many stores locally**: `smriti serve` honours `x-smriti-store` as the Worker does (`<db>.stores/NAME.db`); `--store NAME` for the commands.
+- **Daily extraction cap** (`SMRITI_DAILY_EXTRACTIONS`, off by default): at most that many brain model calls per store per UTC day. Past it
+  notes are stored and searchable, and their facts are extracted on a later day.
+- **Library**: `smriti_mcp::transfer`, `brain_asks_capped`, `brain_step_capped`, `brain_state_capped`, `extractions_today`,
+  `smriti_server::hookcfg::instantiate_for`.
+
 ## 0.7.3
 
 - A model call hook (docs/MODEL-HOOK.md): a host may rewrite what is sent to a chat, embedding or rerank model and the reply
