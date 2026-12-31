@@ -68,7 +68,7 @@ note is ever executed.
 | `memory_answer {question, include_unverified?, scope?}` | read | one chat-model call over the best 6 notes; the answer must name the notes it rests on and may state no number they lack, else the result is `recorded:false` (not a guess). No note matches: no model call. Needs the chat role |
 | `memory_remember {text, kind?, subject?, at?, notes?}` | write | one note (or up to 100 as `notes`); returns its key. `subject` says whose note it is. No model call at write time |
 | `memory_update {key, text}` | write | replaces a note (old version kept as history under the same chain, `<key>:vN` for the new) |
-| `memory_forget {key}` | write | forgets the note and every older version of it: bodies emptied, out of the index, key kept as a tombstone |
+| `memory_forget {key}` | write | forgets the note and every older version of it: bodies emptied, out of the index, key kept as a tombstone; what was copied or derived from it (event quotes, facts, pages, people only it named) is destroyed too |
 | `memory_erase {confirm}` | admin | destroys the whole store; `confirm` must be `erase everything`; see section 5 |
 
 The README lists every argument. Also served (see `tools/list` for the schemas): `memory_facts`, `memory_pages`, `memory_people`, `memory_person`, `memory_resolve`, `memory_import_chat`.

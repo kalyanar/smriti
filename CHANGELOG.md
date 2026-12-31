@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.7.1
+
+- **Facts first (default).** `memory_search` and `memory_answer` take `read` = `auto` (default), `facts` or `notes`. `auto` returns the dated facts
+  the brain read from the notes, then short pieces of the best notes, within 1,958 characters (`SMRITI_FACT_BUDGET`); while there are no facts it
+  reads notes as before. **This changes what a default search returns** once the brain has read something: set `SMRITI_READ=notes` for the old shape.
+  A read's `since`, `until`, `time_of_day` and scope apply to facts too.
+- **What an AI assistant said** is read into facts of its own, never facts about you, and is found when you ask for it. An assistant is known by its
+  role or by you naming it (`assistants` on `memory_import_chat`), not by its name.
+- **Lists and counts** get a larger share of the budget for facts (`SMRITI_LIST_SHARE`, 85). Holding back facts that are too alike is available and off
+  (`SMRITI_ALIKE_COSINE`, `SMRITI_ALIKE_WORDS`).
+- **Optional reranker** for facts (`SMRITI_RERANK`, off).
+- **Brain.** Facts are self-contained English claims with the day they refer to; each claim can add, update, end or repeat a known fact
+  (`SMRITI_FACT_OPS=add` to only add). A caller can state facts with a note and ask for categories of opinion (`facts`, `take_lens`,
+  new tool `memory_hint`). Parts of the extraction prompt and the fact scoring are adapted from Mem0 (Apache-2.0; see THIRD_PARTY_NOTICES).
+- **Forget and erase.** Forgetting a note destroys every copy of its text, including what was derived from it, and completes an unfinished forget
+  from an older build at start. The keyword index is kept sound after deletes.
+- **Chat import** keeps the speaker's name and date in every note; `unit` message, window or session. Optional neighbouring messages, snippet mode,
+  embedding batching and a query-embedding cache reduce cost.
+- **Delete webhook** (off unless a URL is set): [docs/DELETE-WEBHOOK.md](docs/DELETE-WEBHOOK.md).
+- **Models.** `temperature: 0` is sent only to open-weight model families.
+- **Hooks.** When several results rest on one note (its facts), each keeps its own text through a hook's `after`.
+- **SQLite 3.53.2** (rusqlite 0.40, bundled).
+- **LoCoMo evaluation** harness and per-question results: [eval/locomo/](eval/locomo/README.md).
+- **Corrections keep history.** `memory_update` adds the new dated note and keeps the old one as replaced; a search returns the current one, and
+  `memory_item` on the earlier key gives the old text with `replaced_by` and `replaced_at_ms`.
+- The crates and the Worker package are version 0.7.1.
+
 ## 0.6.1
 
 - **Time-aware recall.** `memory_search` and `memory_export` take optional `since` (inclusive) and `until` (exclusive), ISO dates or times, and

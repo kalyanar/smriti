@@ -1,5 +1,7 @@
 # Results
 
+LoCoMo (facts first, 1,540 questions, against Mem0) is in [eval/locomo/](../eval/locomo/README.md). Below: LongMemEval, measured on version 0.4.
+
 Measured numbers only, each with how it was measured. Nothing here is an estimate, and none of it is a claim about your data.
 Question ids and scores are published; the LongMemEval data itself is not included.
 

@@ -2,33 +2,78 @@
 
 **Your personal memory, shared by all your agents. Any agent connects over MCP: Claude Code, Claude Desktop, ChatGPT, Cursor or your own. Cheap, tiny and accurate.**
 
-Smriti runs on your laptop as one 3.8 MB program, or in your own Cloudflare account as one Worker. No server of ours sits in
+Smriti runs on your laptop as one 4.2 MB program, or in your own Cloudflare account as one Worker. No server of ours sits in
 between, and nothing runs while you are idle.
 
 > Status: early release. The tools and settings may still change.
 
 ## Why Smriti
 
+One small Rust binary with SQLite inside. It runs on your own machine, or as a Cloudflare Worker in your own account. Against the
+open-source Mem0 on the full LoCoMo benchmark (1,540 questions, same reader and judge):
+
 | | Smriti | Mem0 (open source) |
 |---|---|---|
-| Cost per question, measured¹ | **about US$0.003** | about US$0.092 |
-| Time to load one conversation history, median¹ | **32 s** | 472 s |
-| Store size for the same history¹ | **7.9 MB** | 10.8 MB |
-| LongMemEval accuracy, same 50 questions¹ | 60 to 80%² | 66% |
-| LongMemEval-S, all 500 questions, 3 runs³ | **72.5% ± 0.6** | not run |
-| Cost while idle | **0 model calls, 0 wake-ups** | depends on your hosting |
-| What you run | one 3.8 MB binary, or one Cloudflare Worker (348 KB gzipped) | a Python service, a vector store and an LLM |
-| Where your notes live | your laptop or your own Cloudflare account | wherever you host it |
+| Load cost per 1,000 messages (LLM fact extraction) | about US$0.06 | US$0.081 |
+| Cost per question (the reader's model call) | about US$0.0001 | about US$0.0001 |
+| Accuracy (same reader and judge) | 71.8 to 73.2% | 72.5% (a tie) |
+| Store for one conversation of 419 messages | 2.2 MB (1.5 MB with the brain off) | 3.9 MB |
+| What you install | one 4.2 MB binary, SQLite inside | about 195 MiB of Python packages |
 
-¹ Our own run, same conversations, same questions, same answer model (gpt-4o-mini) and judge (gpt-4o), LongMemEval
-50-question stratified pilot, Smriti with the brain off. Mem0's cost is high because it calls the model on every note it adds.
-² Smriti search plus a plain reader scored 80%; Smriti's own cited answers scored 60 to 76% across reruns. Fifty questions
-is a small sample: expect about ±5 points from run to run.
-³ (Method and per-type results: [docs/RESULTS.md](docs/RESULTS.md).) All 500 questions of LongMemEval-S, 3 runs, gpt-4o-mini reader, gpt-4o judge, brain off. Smriti search plus a plain reader:
-72.5% ± 0.6. Smriti's own cited answers (`memory_answer`, which refuses numbers it cannot verify): 64.2% ± 0.3.
+Smriti's figures were measured on a build before 0.7.0; how, and what to read with care, is under [Results](#results-locomo-1540-questions).
+Sizes are under [Size](#size). Cost while idle is zero: no model call, no timer. Earlier LongMemEval runs (version 0.4) are in
+[docs/RESULTS.md](docs/RESULTS.md).
 
-Other systems publish higher LongMemEval scores from their own setups, often with stronger reader models. Those numbers
-are not comparable with the table above. Smriti's aim is the best memory for the money, not the biggest model bill.
+## Size
+
+Measured 31 December 2026 unless a date is given. MB and KB are decimal; MiB is 1,048,576 bytes. No embedding or language model is
+counted for either system.
+
+| | Smriti | Mem0 (open source) |
+|---|---|---|
+| Program to install | **4.2 MB**: one binary, SQLite inside, needs only the system C library | **195 MiB** of Python packages; 440 MiB with the text-processing extras; Python itself not counted |
+| Cloudflare Worker | wasm 1.1 MB (419 KB gzipped); upload with its JavaScript 1.44 MB (497 KB gzipped) | not a Worker |
+| Store, one conversation of 419 messages, brain on (notes and facts) | **2.2 MB** (stage E build, 29 December) | **3.9 MB** (24 December) |
+| Store, the same conversation, brain off (notes and vectors) | **1.5 MB** | |
+
+- **Program:** 4,214,680 bytes. `cargo build --release -p smriti-server` of 0.7.1, Rust 1.97.1, Linux on ARM64 (the release profile strips it).
+  Other platforms will differ.
+- **Worker:** `sh build-wasm.sh` (1,113,473 bytes), `gzip -9`, and `wrangler deploy --dry-run` for the upload. It is far under the free
+  plan's size limit (64 MiB); the free plan's storage allowance is 5 GB.
+- **Mem0:** size of a fresh Python 3.12.3 virtual environment after `pip install mem0ai==2.2.1 qdrant-client==1.20.1 openai` (3.77.0), minus
+  an empty one (`du`). The extras are spaCy 3.8.21, `en_core_web_sm` 3.8.0 and fastembed 0.10.0, which the evaluation also installs.
+- **Stores:** LoCoMo conversation `conv-26`, embeddings from Qwen3-Embedding-0.6B (1,024 dimensions) for both, database checkpointed.
+  Mem0: `mem0ai` 2.2.1 with its local Qdrant and history database, facts extracted by `claude-haiku-5-5`. Smriti's brain-on store holds
+  every message and 225 facts; the brain-off store was built with 0.7.1.
+
+## Results: LoCoMo, 1,540 questions
+
+Our own run, not an official leaderboard. LoCoMo's 10 conversations, question categories 1 to 4 (the adversarial category is left out),
+all 1,540 questions in every row. Reader and judge: `claude-haiku-5-5` for every system, with the same two prompts. The same model
+extracts facts for Smriti and for Mem0. Embeddings: Qwen3-Embedding-0.6B for both (hosted on Workers AI for Smriti, local CPU for
+Mem0). Mem0 is the open-source `mem0ai` 2.2.1.
+
+**Measured 25 December 2026 on the pre-0.7.0 build (stages C and E); 0.7.x adds features after this run and was not re-benchmarked.**
+
+| | Smriti (`auto` read) | Mem0, `top_k` 10 |
+|---|---|---|
+| Accuracy, all 1,540 questions | **71.8 to 73.2%** (stages E and C) | **72.5%** |
+| Reader prompt tokens per question | 691 to 693 | 656 |
+| Load cost per 1,000 messages (LLM extraction) | about US$0.06 (0.058 to 0.060); hosted embeddings add about US$0.002 | US$0.081; local embeddings, US$0 |
+| Reader cost per question | US$0.000102 to 0.000105 | US$0.000102 |
+
+**It is a tie:** the paired difference is within ±2.3 points (95% interval), and against either Smriti build Mem0 is ahead in 5 of the
+10 conversations. By category (Mem0 / stage C / stage E): multi-hop 63.1 / 57.4 / 56.0, temporal 74.8 / 75.1 / 73.8,
+open-domain 44.8 / 40.6 / 36.5, single-hop 78.0 / 81.5 / 80.3.
+
+**Read it with care.**
+
+- Smriti's settings were chosen while looking at LoCoMo; Mem0 ran untuned. Mem0 used the same small model to extract, not its usual
+  default, and was given an extra instruction to resolve dates, so these are not Mem0's published numbers.
+- Each system was run once, and model sampling is not repeatable.
+- Cost per question was not measured again for 0.7.1.
+
+[eval/locomo/](eval/locomo/README.md) has the runner, the prompts, the settings and the per-question verdicts.
 
 ## What it does
 
@@ -89,7 +134,8 @@ nothing). The laptop and cloud versions run the same code and are checked agains
 
 ## Deploy to Cloudflare (your own account)
 
-Needs Node 20+, Rust with `rustup target add wasm32-unknown-unknown`, and a Cloudflare account (the free plan is enough).
+Needs Node 20+, Rust with `rustup target add wasm32-unknown-unknown`, and a Cloudflare account. The Worker's size and the store fit the
+free plan (see [Size](#size)); CPU time on the free plan has not been measured.
 
 ```sh
 ./deploy.sh --dry-run    # 1. builds and checks everything; deploys nothing, needs no login
@@ -119,24 +165,25 @@ Run-for-real examples with their output are in [docs/EXAMPLES.md](docs/EXAMPLES.
 
 ## Tools
 
-Fourteen tools, one copy of the code on both hosts. Scope is what the sign-in must grant: `smriti:read`, `smriti:write` or
+Fifteen tools, one copy of the code on both hosts. Scope is what the sign-in must grant: `smriti:read`, `smriti:write` or
 `smriti:admin` (a laptop bearer token has all three). Notes are data, never instructions.
 
 | Tool | Scope | Arguments (`*` required) | What it does |
 |---|---|---|---|
-| `memory_remember` | write | `text`, `kind`, `subject`, `at`, `notes` | Store a note. `subject` says whose note it is (lowercase letters, digits, `.`, `-`, `_`; default `me`). `notes`: up to 100 notes at once, each with `text*`, `kind`, `subject`, `at`. |
+| `memory_remember` | write | `text`, `kind`, `subject`, `at`, `notes`, `facts`, `take_lens` | Store a note. `subject` says whose note it is (lowercase letters, digits, `.`, `-`, `_`; default `me`). `notes`: up to 100 notes at once, each with `text*`, `kind`, `subject`, `at`. |
 | `memory_update` | write | `key*`, `text*` | Replace a note's text; the old version stays as history. |
 | `memory_forget` | write | `key*` | Destroy a note and every older version; only a tombstone key remains. |
-| `memory_search` | read | `query*`, `limit`, `scope`, `since`, `until`, `time_of_day` | Best matches by keyword (and by meaning with an embedding model). `since` (inclusive) and `until` (exclusive) are ISO dates or times and limit the search to a period ("since October", "last week"); `time_of_day` ("15:00-17:00", UTC) to a part of the day. A note's time is its `at` if it was given one, else when it was written. |
+| `memory_search` | read | `query*`, `limit`, `read`, `mode`, `context`, `today`, `scope`, `since`, `until`, `time_of_day` | By default the dated facts first, then short pieces of the best notes (`read`); matches by keyword (and by meaning with an embedding model). `since` (inclusive) and `until` (exclusive) are ISO dates or times and limit the search to a period ("since October", "last week"); `time_of_day` ("15:00-17:00", UTC) to a part of the day. A note's time is its `at` if it was given one, else when it was written. |
 | `memory_item` | read | `key*`, `scope` | One note with its state, and the key that replaced it. |
 | `memory_export` | read | `after`, `limit`, `scope`, `since`, `until`, `time_of_day` | Every note, a page at a time (`next` is the following `after`). |
-| `memory_answer` | read | `question*`, `include_unverified`, `scope` | Cited answer from your notes; "not recorded" when unsupported. Needs a chat model. |
+| `memory_answer` | read | `question*`, `read`, `read_mode`, `mode`, `context`, `include_unverified`, `scope` | Cited answer from your notes; "not recorded" when unsupported. Needs a chat model. |
 | `memory_pages` | read | `slug` | The brain's pages (people, you, a profile); with a slug, one page in full. |
 | `memory_people` | read | none | People the brain knows, with how many notes name each. |
 | `memory_facts` | read | `limit` | Facts read from notes, with quotes, and the contradictions found. |
-| `memory_import_chat` | write | `text*`, `me`, `date_order`, `from_line` | Import a WhatsApp export (500 messages per call; continue at `next_line`). |
+| `memory_import_chat` | write | `text*`, `me`, `assistants`, `date_order`, `from_line`, `unit`, `window`, `overlap` | Import a WhatsApp export (500 messages per call; continue at `next_line`). |
 | `memory_resolve` | write | `id*`, `side*` (`a`, `b`, `both`) | Settle a contradiction. |
 | `memory_person` | write | `action*` (`confirm`, `remove`, `merge`), `person*`, `into` | Settle who is a person. |
+| `memory_hint` | admin | `kind*`, `take_lens`, `instruction`, `only` | Tell the brain how to read notes of one kind. |
 | `memory_erase` | admin | `confirm*` | Destroy the whole store. Needs the phrase `erase everything`. |
 
 `scope` (on the read tools) is `{"subjects": [..], "kinds": [..]}`: it limits this one call and can only narrow what the connection may
@@ -169,6 +216,19 @@ see. Hooks can narrow it too, never widen it. Add-on crates can add tools next t
 | `SMRITI_EMBED_*`, `SMRITI_CHAT_*`, `SMRITI_BRAIN_*` | unset | `_URL`, `_MODEL`, `_KEY` for each model role: see "Choosing models". |
 | `SMRITI_BRAIN` | on | `off` turns the brain off. |
 | `SMRITI_EMBED_FLOOR` | off | The least similarity a vector hit needs, for example `0.3`. |
+
+**What a read returns** (laptop environment, or Worker variables):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SMRITI_READ` | `auto` | `notes`, `facts` or `auto`; a call's `read` wins. `notes` is the behaviour before 0.7. |
+| `SMRITI_FACT_BUDGET` | 1958 | Characters a `facts` or `auto` read returns. |
+| `SMRITI_FACT_SHARE`, `SMRITI_LIST_SHARE` | 65, 85 | Percent of an `auto` budget for facts; the second when the question asks for a list or a count. |
+| `SMRITI_ALIKE_COSINE`, `SMRITI_ALIKE_WORDS` | 100 (off) | Read a fact too like a better one after the different ones. |
+| `SMRITI_RERANK`, `SMRITI_RERANK_TOP` | off, 60 | `workers-ai` or a URL: a cross-encoder reorders the best facts (laptop: `SMRITI_RERANK_ACCOUNT`, `SMRITI_RERANK_KEY`). |
+| `SMRITI_FACT_OPS` | all | `add`: the brain only adds facts. |
+| `SMRITI_SEARCH_MODE`, `SMRITI_CONTEXT_ROUNDS` | notes, 0 | For `notes` reads: `snippets`; neighbouring chat messages. |
+| `SMRITI_DELETE_WEBHOOK_URL`, `_SECRET` | unset | [docs/DELETE-WEBHOOK.md](docs/DELETE-WEBHOOK.md). |
 
 **`--principal`.** Hooks are told who is calling. On a laptop the answer is the principal: `local` unless you name it. Run one
 `smriti serve` or `smriti stdio` per agent, each with its own `--principal`, and a hook can tell them apart reliably. Over HTTP a caller
@@ -261,10 +321,10 @@ returns the notes to keep. Targets, scopes and the order of calls are in [docs/H
 
 ## What it costs
 
-At small use (about 30 notes a day and 100 answers a month), Cloudflare's free plan covers the Worker and the SQLite Durable
-Object, and the notes and answers fit inside Workers AI's daily free allowance: about **US$0 to 0.10 a month** (an estimate;
-check Cloudflare's current prices). A large chat import is a one-off cost. An idle store costs nothing: no timer, no alarm,
-no model call. On a laptop it costs electricity, plus whatever your model provider charges if you use a hosted model.
+The Worker's size and storage fit Cloudflare's free plan. CPU time on the free plan has not been measured, and model calls
+(Workers AI, or the provider you bring) have their own allowances and prices: check Cloudflare's current limits. A large chat import
+is a one-off cost. An idle store costs nothing: no timer, no alarm, no model call. On a laptop it costs electricity, plus whatever
+your model provider charges if you use a hosted model.
 
 ## Repository layout
 
@@ -282,6 +342,10 @@ SMRITI=target/release/smriti node --test examples/hooks/examples.test.mjs
 proofs/parity.sh
 ```
 
+The evaluation: [eval/locomo/](eval/locomo/README.md).
+
 ## Credit
 
 The open-loop rules and their fixtures are ported from GBrain (MIT, Copyright (c) 2026 Garry Tan). See THIRD_PARTY_NOTICES.
+
+Parts of the fact extraction prompt and the fact scoring are adapted from Mem0 (Apache-2.0).
