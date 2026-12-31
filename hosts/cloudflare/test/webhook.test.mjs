@@ -206,3 +206,23 @@ test("the Worker log shows a delete's event being queued and sent (so a silent t
   assert.ok(lines.some((l) => /1 event\(s\) to send/.test(l)), lines.join("|"));
   assert.ok(lines.some((l) => /sent event [0-9a-f]{32}/.test(l)), lines.join("|"));
 });
+
+test("{store} in the URL becomes the store's name; with the store unknown the event is kept, then sent once it is known", async () => {
+  const ep = endpoint();
+  const r = rig({ ...ENV, SMRITI_DELETE_WEBHOOK_URL: "https://gw.example/t/{store}/withdrawn/smriti" }, ep);
+  const k1 = r.rpc("memory_remember", { text: "green tea", subject: "asha" }).key;
+  r.rpc("memory_forget", { key: k1 });
+  await r.settle();
+  assert.equal(ep.calls.length, 0, "no store yet: nothing sent");
+  assert.equal(outbox(r.obj).waiting, 1, "kept in the outbox");
+  r.relay.setStore("home-2");
+  const k2 = r.rpc("memory_remember", { text: "black coffee", subject: "asha" }).key;
+  r.rpc("memory_forget", { key: k2 });
+  await r.settle();
+  assert.deepEqual(ep.calls.map((c) => c.url), ["https://gw.example/t/home-2/withdrawn/smriti"]);
+  r.clock.t += 31000; r.obj.db.exec("update smr_webhook_outbox set next_ms = 0");
+  r.rpc("memory_search", { query: "tea" }); await r.settle();
+  assert.equal(ep.calls.length, 2, "the kept event goes on a later request");
+  assert.equal(ep.calls[1].url, "https://gw.example/t/home-2/withdrawn/smriti");
+  assert.equal(outbox(r.obj).waiting, 0);
+});

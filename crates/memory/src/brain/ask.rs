@@ -128,6 +128,16 @@ pub struct Msg {
     pub assistant: bool,
     pub text: String,
 }
+/// The name of a sender the graph does not hold but who is a subject of the store (a household's store writes the subject's id
+/// as the sender): the id with its first letter capital. A chat's proposed people (`p-...`) keep no name here, as before.
+fn household_name(node: &str) -> String {
+    let mut c = node.chars();
+    match c.next() {
+        Some(first) if !node.starts_with("p-") => first.to_uppercase().chain(c).collect(),
+        _ => String::new(),
+    }
+}
+
 /// One pair of a judge unit.
 #[derive(Clone, Debug)]
 pub struct Pair {
@@ -485,7 +495,7 @@ fn next_ask_at(db: &mut dyn Db, names: &Names, now_ms: i64, model: &str, ahead: 
                         let name = if node == s {
                             names.subject_name.to_string()
                         } else {
-                            names.contacts.iter().find(|(i, _)| *i == node).map(|(_, nm)| nm.to_string()).unwrap_or_default()
+                            names.contacts.iter().find(|(i, _)| *i == node).map(|(_, nm)| nm.to_string()).unwrap_or_else(|| household_name(&node))
                         };
                         (node, name)
                     }

@@ -44,6 +44,12 @@ pub trait Env {
     fn wants_deleted(&self) -> bool {
         false
     }
+    /// A household's store (several subjects, one assistant each): notes of every subject are read into facts, each attributed
+    /// to its subject by name. Default no: the brain reads the owner's own notes only. A fact is still read only by a caller
+    /// whose scope allows the note it came from.
+    fn all_subjects(&self) -> bool {
+        false
+    }
 }
 
 /// What the caller may do, from the sign-in (bearer or OAuth scopes).
@@ -1017,6 +1023,14 @@ pub(crate) fn day_number(day: &str) -> Option<i64> {
 
 /// `memory_search`. Hits are listed one note each, so every hook sees every note it may hand out; [`assemble`] then joins the
 /// notes of one block of chat messages into one hit.
+/// Queues a written note for the brain: as its subject's, or (a household's store) as the owner's event said by that subject.
+fn ingest_note(db: &mut dyn Db, env: &dyn Env, subject: &str, key: &str, text: &str, at_ms: i64, now_ms: i64) -> Result<bool, MemoryError> {
+    if env.all_subjects() && !subject.is_empty() && subject != own::ME {
+        return Ok(own::ingest(db, key, text, at_ms, SECTION, subject, "me", now_ms)?);
+    }
+    Ok(own::ingest_about(db, subject, key, text, at_ms, SECTION, now_ms)?)
+}
+
 fn search(db: &mut dyn Db, env: &dyn Env, args: &Value, models: &mut Models, after: &mut After, gate: &mut Gate, cfg: &Config) -> Result<Value, MemoryError> {
     let (asked, given) = answer::split_today(text_arg(args, "query", 512)?);
     let q = if asked.trim().is_empty() { text_arg(args, "query", 512)? } else { asked };
@@ -1403,7 +1417,7 @@ fn run(db: &mut dyn Db, env: &dyn Env, name: &str, args: &Value, models: &mut Mo
                         after.backfill |= models.embed.is_some();
                     }
                 }
-                if models.brain && w.new { after.brain |= own::ingest_about(db, it.subject, &key, it.text, it.at, SECTION, now)?; }
+                if models.brain && w.new { after.brain |= ingest_note(db, env, it.subject, &key, it.text, it.at, now)?; }
                 stored += usize::from(w.new);
                 with_vector += usize::from(emb.is_some());
                 keys.push(key);
@@ -1428,7 +1442,7 @@ fn run(db: &mut dyn Db, env: &dyn Env, name: &str, args: &Value, models: &mut Mo
             };
             after.wrote = true;
             after.backfill |= asked && emb.is_none();
-            if models.brain { after.brain |= own::ingest_about(db, &old.subject, &new_key, text, now, SECTION, now)?; }
+            if models.brain { after.brain |= ingest_note(db, env, &old.subject, &new_key, text, now, now)?; }
             // A changed text is told to the webhook (names only); the same text saved again is not a change.
             if env.wants_deleted() && old.body != text { after.updated.push(NoteRef::of(&old)); }
             Ok(json!({"key":new_key,"replaced":key}))
@@ -1489,7 +1503,7 @@ fn run(db: &mut dyn Db, env: &dyn Env, name: &str, args: &Value, models: &mut Mo
 }
 
 /// Every note an erase is about to destroy (all that are not already forgotten), at most [`webhook::MAX_ERASE_NOTES`], by id.
-fn all_notes(db: &mut dyn Db) -> Result<Vec<NoteRef>, MemoryError> {
+pub fn all_notes(db: &mut dyn Db) -> Result<Vec<NoteRef>, MemoryError> {
     let (mut out, mut last) = (Vec::new(), 0i64);
     while out.len() < webhook::MAX_ERASE_NOTES {
         let rows = db.query("SELECT id, key, kind, subject FROM smriti_mem_item WHERE id > ? AND state != 2 ORDER BY id LIMIT 2000", &[Sql::Int(last)])?;

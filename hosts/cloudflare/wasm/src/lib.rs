@@ -24,6 +24,7 @@ thread_local! {
     static MADE: Cell<bool> = const { Cell::new(false) };
     /// This request asked for the notes it deletes (the shell has a delete webhook configured): see `Env::wants_deleted`.
     static WANT_DELETED: Cell<bool> = const { Cell::new(false) };
+    static ALL_SUBJECTS: Cell<bool> = const { Cell::new(false) };
 }
 
 fn take(packed: u64) -> Vec<u8> {
@@ -126,6 +127,9 @@ impl Env for Host {
     fn wants_deleted(&self) -> bool {
         WANT_DELETED.with(Cell::get)
     }
+    fn all_subjects(&self) -> bool {
+        ALL_SUBJECTS.with(Cell::get)
+    }
 }
 
 /// The answers a host fetched from its remote hooks: `{scope, calls: [{seq, name, deny?, args?, scope?}], answer_keys: [key] | null}` (see `hook_plan`).
@@ -160,6 +164,7 @@ fn serve(request: Value) -> Value {
         MADE.with(|m| m.set(true));
     }
     WANT_DELETED.with(|w| w.set(request["delete_webhook"].as_bool() == Some(true)));
+    ALL_SUBJECTS.with(|w| w.set(request["all_subjects"].as_bool() == Some(true)));
     // The shell embedded the call's text already (its model call is async); `embed` is that vector.
     let mut pre = request["embed"]["vector"].as_array().map(|a| Precomputed {
         model: request["embed"]["model"].as_str().unwrap_or("").to_string(),
@@ -294,6 +299,11 @@ fn job(op: &str, request: &Value) -> Value {
                 let p = smriti_mcp::webhook::Pending { queued_ms: request["queued_ms"].as_i64().unwrap_or(0), id: request["id"].as_str().unwrap_or("").into(), body: String::new(), tries: request["tries"].as_u64().unwrap_or(0) as u32 };
                 if op == "webhook_sent" { smriti_mcp::webhook::sent(db, &p)? } else { smriti_mcp::webhook::failed(db, &p, Host.now_ms())? }
                 Ok(json!({"waiting":smriti_mcp::webhook::waiting(db)?}))
+            }
+            // The events an owner's wipe of the whole store reports (the wipe destroys the store without a `memory_erase` call).
+            "webhook_wipe_events" => {
+                let notes = smriti_mcp::all_notes(db)?;
+                Ok(json!({"webhook":smriti_mcp::webhook::events(&notes, &Host).into_iter().map(|e| json!({"id":e.id,"body":e.body})).collect::<Vec<_>>()}))
             }
             "webhook_status" => {
                 let s = smriti_mcp::webhook::status(db)?;

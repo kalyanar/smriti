@@ -8,6 +8,7 @@ import wasmModule from "./smriti.wasm";
 import { hooksOf, hookedRpc } from "./hooks.mjs";
 import { makeRelay } from "./webhook.mjs";
 import { readMemo } from "./memo.mjs";
+import { storeOf, STORE_HEADER } from "./stores.mjs";
 
 const SCOPES = ["smriti:read", "smriti:write", "smriti:admin"];
 const DAY_S = 86400;
@@ -274,27 +275,28 @@ export class SmritiStore extends DurableObject {
   }
   /// One MCP message (or batch) for a caller with `scopes`. Returns the reply text, null for a notification, and, for
   /// an erase, destroys the object's whole storage afterwards.
-  async rpc(scopes, body, principal = "unknown", client = "") {
+  async rpc(scopes, body, principal = "unknown", client = "", store = "owner") {
+    this.relay.setStore(store);
     this.relay.before(); // sends what an earlier failure left in the outbox, once its time has come
     const want = textToEmbed(body);
     // A search or an answer may be run more than once (memo.mjs): storage is read once.
-    return want?.query ? this.memo.during(() => this.#rpc(scopes, body, principal, want)) : this.#rpc(scopes, body, principal, want);
+    return want?.query ? this.memo.during(() => this.#rpc(scopes, body, principal, want, client, store)) : this.#rpc(scopes, body, principal, want, client, store);
   }
-  async #rpc(scopes, body, principal, want) {
+  async #rpc(scopes, body, principal, want, client, store) {
     const e0 = performance.now();
     const embed = want ? (want.texts ? await embedMany(this.env, want.texts) : await embedText(this.env, want.text, want.query)) : null;
     let embedMs = performance.now() - e0;
     const floor = Number(this.env.SMRITI_EMBED_FLOOR);
-    const common = { ...(this.env.SMRITI_BRAIN === "off" ? { brain: false } : {}), ...(embed ? { embed, dim: Math.min((embed.vector ?? embed.vectors[0]).length, dimsCap(this.env)) } : {}), ...(readVars(this.env) ? { read: readVars(this.env) } : {}), ...(Number.isFinite(floor) && this.env.SMRITI_EMBED_FLOOR ? { floor } : {}), ...(this.relay.configured ? { delete_webhook: true } : {}) };
+    const common = { ...(this.env.SMRITI_BRAIN === "off" ? { brain: false } : {}), ...(embed ? { embed, dim: Math.min((embed.vector ?? embed.vectors[0]).length, dimsCap(this.env)) } : {}), ...(readVars(this.env) ? { read: readVars(this.env) } : {}), ...(Number.isFinite(floor) && this.env.SMRITI_EMBED_FLOOR ? { floor } : {}), ...(this.relay.configured ? { delete_webhook: true } : {}), ...(this.env.SMRITI_FACT_SUBJECTS === "all" ? { all_subjects: true } : {}) };
     let chat;
     if (reranks(this.env) && want?.query) { // the wasm says what would be scored, the model scores it, the call is then run with the scores
-      const ask = this.#wasm({ op: "rerank_ask", scopes, body, ...common });
+      const ask = await this.#wasm({ op: "rerank_ask", scopes, body, ...common });
       const r0 = performance.now();
       const scored = ask.texts?.length > 1 ? await rerankScores(this.env, ask.query, ask.texts) : null;
       embedMs += performance.now() - r0;
       if (scored) common.rerank = scored;
     }
-    const hooks = hooksOf(this.env);
+    const hooks = hooksOf(this.env, store);
     if (hooks.length) { // hooks are configured: ask them first (hooks.mjs), then run the call with their answers
       const ask = want?.answer ? { question: want.question } : undefined;
       const c0 = performance.now();
@@ -306,13 +308,13 @@ export class SmritiStore extends DurableObject {
       return await this.#finish(out, embed, embedMs);
     }
     if (want?.answer) { // retrieval first (the wasm), then the model call (async, here), then the check (the wasm again)
-      const prep = this.#wasm({ op: "answer_prepare", question: want.question, ...common });
+      const prep = await this.#wasm({ op: "answer_prepare", question: want.question, ...common });
       if (!prep.err && prep.notes > 0) { const c0 = performance.now(); chat = await chatText(this.env, prep.messages, 1200, this.#extras());
         if (chat !== undefined && !this.#wasm({ op: "answer_ok", reply: chat }).ok) { console.log(`chat: reply of ${chat.length} chars not in the expected form, retrying once`); chat = await chatText(this.env, prep.messages, 1200, this.#extras()); }
         if (this.env.SMRITI_TEST_OPS === "1") console.log(`answer-test: today=${JSON.stringify(/Today is [^.]*\./.exec(JSON.stringify(prep.messages))?.[0] ?? null)} reply=${JSON.stringify(chat)}`); // proofs only: never in a real run
         embedMs += performance.now() - c0; }
     }
-    const out = this.#wasm({ scopes, body, ...common, ...(chat !== undefined ? { chat } : {}) });
+    const out = await this.#wasm({ scopes, body, ...common, ...(chat !== undefined ? { chat } : {}) });
     return await this.#finish(out, embed, embedMs);
   }
   async #finish(out, embed, embedMs) {
@@ -326,6 +328,16 @@ export class SmritiStore extends DurableObject {
       if (out.brain) await this.#arm(1000); // a note was ingested: the cycle is queued; with the queue empty there is no alarm
     }
     return { body: out.body, embedMs };
+  }
+  /// Maintenance (the owner secret, /v1/admin/erase-store): the whole store goes (as `memory_erase` does).
+  async wipe(store = "") {
+    this.relay.setStore(store);
+    if (this.relay.configured) { // the notes about to go are reported like an erase's; a failure here never stops the wipe
+      try { this.relay.after(await this.#wasm({ op: "webhook_wipe_events" })); } catch (e) { console.log(`delete webhook: wipe not reported: ${e?.message || e}`); }
+    }
+    this.memo.clear(); queryCache.clear();
+    await this.ctx.storage.deleteAll(); await this.ctx.storage.deleteAlarm();
+    return { erased: true };
   }
   /// Proofs only (reached only through the SMRITI_TEST_OPS route): runs statements on the object's store, then has the wasm make its tables
   /// again, as the next activation does, so a store seeded in an older form is upgraded.
@@ -363,24 +375,24 @@ export class SmritiStore extends DurableObject {
       let r = { next: null };
       // Up to BRAIN_PARALLEL units of one phase go to the model together (a unit is one batch of messages; the replies are applied
       // in order, each to the unit that is next at that point), so a long import is not one model call after another.
-      const asks = model ? this.#wasm({ op: "brain_asks", model, most: BRAIN_PARALLEL }) : { asks: [] };
+      const asks = model ? await this.#wasm({ op: "brain_asks", model, most: BRAIN_PARALLEL }) : { asks: [] };
       if (asks.err) console.log(`alarm: brain ask failed: ${asks.err}`);
       if (asks.asks?.length) { // units of model work: the calls are async, the store is not held across them
         const t0 = Date.now();
         const replies = await Promise.all(asks.asks.map((m) => chatText(this.env, m, 6000, this.#extras("brain"), "brain"))); // a unit lists many facts: the answer's cap would cut the JSON off
         console.log(`alarm: brain model units ${replies.length}, replies ${replies.map((x) => (x ? x.length : 0)).join("/")} chars, ${Date.now() - t0} ms`);
         for (const reply of replies) {
-          const done = this.#wasm({ op: "brain_answer", model, reply: reply || null, ...(this.env.SMRITI_FACT_OPS ? { ops: this.env.SMRITI_FACT_OPS } : {}) });
+          const done = await this.#wasm({ op: "brain_answer", model, reply: reply || null, ...(this.env.SMRITI_FACT_OPS ? { ops: this.env.SMRITI_FACT_OPS } : {}) });
           if (done.err) console.log(`alarm: brain answer failed: ${done.err}`);
           if (!reply) break; // a failed unit delays the cursor; the units after it are asked again
         }
         r = { next: 0 };
       } else {
-        r = this.#wasm({ op: "brain_step", ...(model ? { model } : {}) });
+        r = await this.#wasm({ op: "brain_step", ...(model ? { model } : {}) });
         if (r.err) { console.log(`alarm: brain step failed: ${r.err}`); r = { next: null }; }
       }
       next = r.next;
-      console.log(`alarm: brain (next ${next}) job ${JSON.stringify(this.#wasm({ op: "brain_state" }).job)}`);
+      console.log(`alarm: brain (next ${next}) job ${JSON.stringify((await this.#wasm({ op: "brain_state" })).job)}`);
     }
     await this.#backfill();
     // Inside the handler this call replaces the alarm that is running; checking `getAlarm()` first (as `#arm` does for a request)
@@ -399,7 +411,7 @@ export class SmritiStore extends DurableObject {
     const model = this.env.SMRITI_EMBED_MODEL;
     if (!model) return;
     try {
-      const todo = this.#wasm({ op: "missing", limit: batchSize(this.env), ...(readVars(this.env) ? { read: readVars(this.env) } : {}) });
+      const todo = await this.#wasm({ op: "missing", limit: batchSize(this.env), ...(readVars(this.env) ? { read: readVars(this.env) } : {}) });
       if (todo.err) throw new Error(todo.err);
       if (!todo.items.length) { sql.exec("DELETE FROM smriti_job"); return; } // drained: no model call, no new alarm
       // One request for the whole batch (the model's API takes a list).
@@ -408,10 +420,10 @@ export class SmritiStore extends DurableObject {
       const items = todo.items.map(([id], i) => ({ id, model, vector: got.vectors[i] }));
       const dim = Math.min(items[0].vector.length, dimsCap(this.env));
       // The model or its width may have changed since the stored vectors were made: drop them all and start again.
-      const re = this.#wasm({ op: "reconcile", model, dim });
+      const re = await this.#wasm({ op: "reconcile", model, dim });
       if (re.err) throw new Error(re.err);
       if (re.reset) { sql.exec("DELETE FROM smriti_job"); await this.ctx.storage.setAlarm(Date.now() + 500); return; }
-      const put = this.#wasm({ op: "put", dim, items });
+      const put = await this.#wasm({ op: "put", dim, items });
       if (put.err) throw new Error(put.err);
       sql.exec("DELETE FROM smriti_job");
       // A short batch means the queue is empty: no further alarm. A full one may have more behind it.
@@ -610,10 +622,23 @@ export default {
       if (url.pathname.startsWith("/.well-known/oauth-protected-resource") || url.pathname === "/mcp") {
         // An optional static token for scripts that cannot do OAuth: read and write, never admin; none unless the person set one.
         const bearer = (request.headers.get("authorization") || "").match(/^Bearer (\S{1,4096})$/)?.[1];
-        if (bearer && env.SMRITI_API_TOKEN && (await same(bearer, env.SMRITI_API_TOKEN))) return await call(request, env, "smriti:read smriti:write", "api-token");
+        if (bearer && env.SMRITI_API_TOKEN && (await same(bearer, env.SMRITI_API_TOKEN))) {
+          const s = storeOf(request.headers, true); // only this caller may name a store (stores.mjs)
+          if (s.error) return json({ error: s.error }, 400);
+          return await call(request, env, "smriti:read smriti:write", "api-token", "", s);
+        }
         return await resourceServer(url.origin, server).fetch(request, oauthEnv, ctx);
       }
       if (url.pathname.startsWith("/.well-known/") || url.pathname.startsWith("/v1/oauth/")) return await server.fetch(request, oauthEnv, ctx);
+      if (url.pathname === "/v1/admin/erase-store") {
+        // The deployment owner erases one store (the default one unless a name is given). Never reachable with the API token or OAuth.
+        const bearer = (request.headers.get("authorization") || "").match(/^Bearer (\S{1,4096})$/)?.[1];
+        if (request.method !== "POST" || !bearer || !env.SMRITI_OWNER_SECRET || !(await same(bearer, env.SMRITI_OWNER_SECRET))) return new Response("{}", { status: 401 });
+        const named = new URL(request.url).searchParams.get("store");
+        const s = named ? storeOf(new Headers({ [STORE_HEADER]: named }), true) : storeOf(new Headers(), false);
+        if (s.error) return json({ error: s.error }, 400);
+        return json(await env.STORE.get(env.STORE.idFromName(s.name)).wipe(s.store));
+      }
       if (url.pathname === "/__test/sql" && env.SMRITI_TEST_OPS === "1") {
         // Proofs only (SMRITI_TEST_OPS=1, set by parity.sh): see the local host's route of the same name.
         const bearer = (request.headers.get("authorization") || "").match(/^Bearer (\S{1,4096})$/)?.[1];
@@ -632,13 +657,13 @@ export default {
 };
 
 /// One MCP message for a caller with `scopes`, answered by the person's object.
-async function call(request, env, scopes, principal, client = "") {
+async function call(request, env, scopes, principal, client = "", which = storeOf(new Headers(), false)) {
   if (request.method !== "POST") return new Response(null, { status: 405, headers: { allow: "POST" } });
   const body = await request.text();
   if (body.length > 262144) return json({ error: "request too large" }, 413);
   const t0 = performance.now();
-  const stub = env.STORE.get(env.STORE.idFromName(OWNER));
-  const result = await stub.rpc(scopes, body, principal, client);
+  const stub = env.STORE.get(env.STORE.idFromName(which.name));
+  const result = await stub.rpc(scopes, body, principal, client, which.store);
   const { body: reply, embedMs } = result;
   const total = performance.now() - t0;
   const timing = { "server-timing": `store;dur=${Math.max(0, total - embedMs).toFixed(1)}, model;dur=${embedMs.toFixed(1)}` };

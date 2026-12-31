@@ -4,6 +4,8 @@
 // Configuration: the variable SMRITI_HOOKS, JSON:
 //   [{ "id": "audit", "binding": "AUDIT_SVC" | "url": "https://...", "kind": "hook",
 //      "ops": ["remember", "update"], "failure": "closed" | "open", "timeout_ms": 5000 }, ...]
+// A `url` may contain `{store}`: it is replaced by the name of the store the call belongs to (stores.mjs), so one deployment with many
+// stores calls back the right owner (e.g. https://gw.example/t/{store}/smriti/hook).
 // `binding` names a service binding of the Worker (its fetch is called); `url` is a base URL. The bearer token of an entry is the
 // secret SMRITI_HOOK_TOKEN_<ID> (the id upper-cased, other characters as `_`). `ops` defaults to every operation; `failure`
 // defaults to "closed"; `timeout_ms` to 5000.
@@ -34,7 +36,7 @@ function opMatcher(ops) {
 
 /// The configured entries, in order, each with a client. `[]` when nothing is configured. Throws on a malformed list (the
 /// host should refuse to serve rather than run without the hooks the owner asked for).
-export function hooksOf(env) {
+export function hooksOf(env, store = "owner") {
   let list;
   if (env.SMRITI_AUTHORIZER || env.SMRITI_AUTHORIZER_URL) {
     throw new Error(`SMRITI_AUTHORIZER and SMRITI_AUTHORIZER_URL were removed in 0.6.0; list the service as a plain hook in SMRITI_HOOKS; ${MIGRATION}`);
@@ -58,7 +60,7 @@ export function hooksOf(env) {
     const entry = { id, kind, failure, covers: opMatcher(c.ops), timeoutMs };
     entry.post = async (path, payload) => {
       const init = { method: "POST", signal: AbortSignal.timeout(timeoutMs), headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(payload) };
-      const r = binding ? await binding.fetch(`https://hook${path}`, init) : await fetch(`${c.url.replace(/\/$/, "")}${path}`, init);
+      const r = binding ? await binding.fetch(`https://hook${path}`, init) : await fetch(`${c.url.replace(/\/$/, "").replaceAll("{store}", encodeURIComponent(store))}${path}`, init);
       if (!r.ok) throw new Error(`hook ${id} ${path}: HTTP ${r.status}`);
       return r.json();
     };
@@ -154,7 +156,7 @@ async function afterNotes(st, principal, name, notes, client) {
 /// Returns `{out, chat}`: the wasm's reply (already narrowed by the hooks' `after`) and the model's text.
 export async function hookedRpc(entries, principal, wasm, { scopes, body, common, answer, chat, client }) {
   // 1. what the message would do
-  const plan = wasm({ op: "hook_plan", scopes, body, hooks: {}, ...common });
+  const plan = await wasm({ op: "hook_plan", scopes, body, hooks: {}, ...common });
   if (plan.err) throw new Error(plan.err);
   // 2. the chain, for each call
   const states = [];
@@ -166,12 +168,12 @@ export async function hookedRpc(entries, principal, wasm, { scopes, body, common
   if (answer && answering) {
     if (typeof answering.args?.question === "string") question = answering.args.question;
     const auth = { scope: answering.scope };
-    const cand = wasm({ op: "answer_prepare", question, auth: { ...auth, candidates: true }, ...common });
+    const cand = await wasm({ op: "answer_prepare", question, auth: { ...auth, candidates: true }, ...common });
     if (!cand.err) {
       let notes = cand.candidates.map((c) => ({ key: c.id, kind: c.kind, subject: c.subject, text: "" }));
       notes = await afterNotes(answering, principal, "memory_answer", notes, client);
       answerKeys = notes.map((n) => n.key);
-      const prep = wasm({ op: "answer_prepare", question, auth: { ...auth, results: answerKeys }, ...common });
+      const prep = await wasm({ op: "answer_prepare", question, auth: { ...auth, results: answerKeys }, ...common });
       if (!prep.err && prep.notes > 0) text = await chat(prep.messages);
     }
   }
@@ -179,7 +181,7 @@ export async function hookedRpc(entries, principal, wasm, { scopes, body, common
   // one and the object's backfill gives it one.
   const calls = states.map((s) => ({ seq: s.seq, name: s.name, ...(s.deny != null ? { deny: s.deny } : {}), ...(s.changed ? { args: s.args } : {}), ...(s.scope ? { scope: s.scope } : {}) }));
   const run = states.some((s) => s.changed) ? { ...common, embed: undefined, dim: undefined } : common;
-  const out = wasm({ scopes, body, principal, ...who(client), hooks: { calls, answer_keys: answerKeys }, ...run, ...(text !== undefined ? { chat: text } : {}) });
+  const out = await wasm({ scopes, body, principal, ...who(client), hooks: { calls, answer_keys: answerKeys }, ...run, ...(text !== undefined ? { chat: text } : {}) });
   if (out.err) return { out, chat: text };
   // 5. after: on what search, item and export return
   const request = JSON.parse(body);
