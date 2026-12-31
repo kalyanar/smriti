@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- A model call hook (docs/MODEL-HOOK.md): a host may rewrite what is sent to a chat, embedding or rerank model and the reply
+  before it is read. Native: `smriti_mcp::model_hook`; Worker: `setModelHook` (`hosts/cloudflare/model-hook.mjs`). None is
+  installed by default, and nothing changes without one.
+
 ## 0.7.2
 
 - Cloudflare: one deployment can hold many stores. A caller with `SMRITI_API_TOKEN` names one with the `x-smriti-store` header

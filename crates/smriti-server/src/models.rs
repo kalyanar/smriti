@@ -1,7 +1,8 @@
 //! The person's model settings, one per role (docs/SPEC-DEPLOY.md 4): any OpenAI-compatible endpoint, or Ollama
 //! (`url = ollama` means its local OpenAI-compatible address). Unset means the role is off.
 use smriti_memory::{Embedder, Kind, MemoryError};
-use smriti_mcp::{Chat, Rerank};
+use smriti_mcp::{Chat, Rerank, model_hook};
+use smriti_mcp::model_hook::ModelHook;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -22,6 +23,8 @@ pub struct Role {
     pub batch: usize,
     /// Ask the endpoint itself for vectors of this width (`dimensions`, SMRITI_EMBED_API_DIMS=1 with SMRITI_EMBED_DIMS) instead of only cutting them here.
     pub api_dims: Option<usize>,
+    /// The host's model call hook (docs/MODEL-HOOK.md): every call of this role passes through it.
+    pub hook: Option<&'static dyn ModelHook>,
 }
 
 impl Role {
@@ -51,7 +54,7 @@ impl Role {
         }
         let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(60))).http_status_as_error(false).build().into();
         let batch = std::env::var("SMRITI_EMBED_BATCH").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(32, |n| n.clamp(1, 100));
-        Some(Role { url, key: get("KEY"), model, agent, omit: Arc::new(AtomicU8::new(0)), batch, api_dims: None })
+        Some(Role { url, key: get("KEY"), model, agent, omit: Arc::new(AtomicU8::new(0)), batch, api_dims: None, hook: model_hook::installed() })
     }
 
     /// The brain's role, `SMRITI_BRAIN_URL` / `_MODEL` / `_KEY` (SMRITI_BRAIN itself is only the on/off switch): what is not set is the chat
@@ -101,7 +104,7 @@ impl Role {
 
     /// One embedding, `/embeddings`.
     pub fn embed_one(&self, text: &str) -> Result<Vec<f32>, MemoryError> {
-        let r = self.post("/embeddings", &self.embed_body(json!(text)))?;
+        let r = model_hook::embed(self.hook, &[text], |t| self.post("/embeddings", &self.embed_body(json!(t[0]))))?;
         let arr = r["data"][0]["embedding"].as_array().ok_or_else(|| MemoryError("the embedding reply has no vector".into()))?;
         Ok(arr.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect())
     }
@@ -113,7 +116,7 @@ impl Role {
         let mut calls = 0;
         for chunk in texts.chunks(self.batch.max(1)) {
             calls += 1;
-            let r = self.post("/embeddings", &self.embed_body(json!(chunk)))?;
+            let r = model_hook::embed(self.hook, chunk, |t| self.post("/embeddings", &self.embed_body(json!(t))))?;
             let data = r["data"].as_array().ok_or_else(|| MemoryError("the embedding reply has no vectors".into()))?;
             let mut rows: Vec<(usize, Vec<f32>)> = data.iter().enumerate().filter_map(|(i, d)| Some((d["index"].as_u64().map_or(i, |x| x as usize), d["embedding"].as_array()?.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect()))).collect();
             rows.sort_by_key(|(i, _)| *i);
@@ -130,6 +133,10 @@ impl Role {
 
     /// One chat completion, `/chat/completions`: the reply text.
     pub fn chat(&self, messages: Value) -> Result<String, MemoryError> {
+        model_hook::chat(self.hook, &messages, |m| self.send_chat(m.clone()))
+    }
+
+    fn send_chat(&self, messages: Value) -> Result<String, MemoryError> {
         // `reasoning_effort: none` keeps reasoning models (Qwen3 on Ollama) from spending the call on a think block.
         // Some OpenAI-compatible providers refuse `response_format` or `temperature` with a 400. Both are sent first; a 400 whose
         // message names one of them is retried without it, and the role remembers, so the failed call happens once per process.
@@ -242,6 +249,7 @@ pub struct Reranker {
     pub url: String,
     key: Option<String>,
     agent: ureq::Agent,
+    hook: Option<&'static dyn ModelHook>,
 }
 impl Reranker {
     /// `SMRITI_RERANK`: `workers-ai` (the account in SMRITI_RERANK_ACCOUNT or CLOUDFLARE_ACCOUNT_ID, the model in
@@ -262,11 +270,17 @@ impl Reranker {
         Some(Reranker::new(url, get("SMRITI_RERANK_KEY"), Duration::from_secs(5)))
     }
     fn new(url: String, key: Option<String>, wait: Duration) -> Reranker {
-        Reranker { url, key, agent: ureq::Agent::config_builder().timeout_global(Some(wait)).build().into() }
+        Reranker { url, key, agent: ureq::Agent::config_builder().timeout_global(Some(wait)).build().into(), hook: model_hook::installed() }
     }
 }
 impl Rerank for Reranker {
     fn rerank(&mut self, question: &str, texts: &[&str]) -> Result<Vec<f32>, MemoryError> {
+        model_hook::rerank(self.hook, question, texts, |q, t| self.send(q, t))
+    }
+}
+
+impl Reranker {
+    fn send(&self, question: &str, texts: &[&str]) -> Result<Vec<f32>, MemoryError> {
         let mut req = self.agent.post(&self.url);
         if let Some(k) = &self.key {
             req = req.header("authorization", &format!("Bearer {k}"));
@@ -323,7 +337,7 @@ mod tests {
     }
     fn role(url: String, batch: usize, api_dims: Option<usize>) -> Role {
         let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(5))).build().into();
-        Role { url, key: None, model: "toy".into(), agent, omit: Arc::new(AtomicU8::new(0)), batch, api_dims }
+        Role { url, key: None, model: "toy".into(), agent, omit: Arc::new(AtomicU8::new(0)), batch, api_dims, hook: None }
     }
 
     #[test]
@@ -349,6 +363,29 @@ mod tests {
         let b = bodies.lock().unwrap();
         assert!(b.iter().take(2).all(|x| ["temperature", "top_p", "top_k"].iter().all(|k| x.get(k).is_none())), "{b:?}");
         assert_eq!(b[2]["temperature"], 0, "{b:?}");
+    }
+
+    /// A toy hook: upper case on the way out.
+    struct Upper;
+    impl ModelHook for Upper {
+        fn before_model(&self, _role: model_hook::ModelRole, request: &mut Value) -> Result<model_hook::Context, MemoryError> {
+            *request = serde_json::from_str(&request.to_string().to_uppercase().replace("\"CONTENT\"", "\"content\"").replace("\"ROLE\"", "\"role\"")).unwrap();
+            Ok(Box::new(()))
+        }
+    }
+
+    #[test]
+    fn every_request_of_a_role_passes_through_the_model_hook() {
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let mut r = role(fake(bodies.clone()), 2, None);
+        r.hook = Some(&Upper);
+        r.embed_one("one kiln").unwrap();
+        r.embed_many(&["a", "b", "c"]).unwrap();
+        let _ = r.chat(json!([{"role":"user","content":"hello"}])); // the fake has no chat reply: only the request matters
+        let b = bodies.lock().unwrap();
+        assert_eq!(b[0]["input"], "ONE KILN", "{b:?}");
+        assert_eq!((&b[1]["input"], &b[2]["input"]), (&json!(["A", "B"]), &json!(["C"])), "{b:?}");
+        assert_eq!(b[3]["messages"][0]["content"], "HELLO", "{b:?}");
     }
 
     #[test]
@@ -420,7 +457,7 @@ mod retry_tests {
     }
     fn role(url: String) -> Role {
         let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(10))).http_status_as_error(false).build().into();
-        Role { url, key: None, model: "gemma-4-26b".into(), agent, omit: Arc::new(AtomicU8::new(0)), batch: 32, api_dims: None }
+        Role { url, key: None, model: "gemma-4-26b".into(), agent, omit: Arc::new(AtomicU8::new(0)), batch: 32, api_dims: None, hook: None }
     }
 
     #[test]

@@ -10,6 +10,7 @@ pub mod access;
 pub mod cheap;
 mod facts;
 pub mod hooks;
+pub mod model_hook;
 pub mod webhook;
 use access::{Access, Gate, Target};
 use hooks::{Chain, Op, OwnedTarget, Run};
