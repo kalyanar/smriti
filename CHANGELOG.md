@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.2
 
 - Cloudflare: one deployment can hold many stores. A caller with `SMRITI_API_TOKEN` names one with the `x-smriti-store` header
   (`hosts/cloudflare/stores.mjs`); `{store}` in a hook or delete-webhook URL becomes its name; `POST /v1/admin/erase-store?store=NAME`
@@ -8,6 +8,8 @@
 - Cloudflare: `SMRITI_FACT_SUBJECTS=all` reads the notes of every subject in a store into facts, each attributed by name
   (default: the owner's own notes only).
 - Fixed: the Worker failed with `client is not defined` on every call when `SMRITI_HOOKS` was set.
+- Fixed: a store could not be used again right after `erase-store` (its tables were not made again until the object restarted).
+- The crates and the Worker package are version 0.7.2.
 
 ## 0.7.1
 

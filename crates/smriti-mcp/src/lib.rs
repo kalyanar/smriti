@@ -1026,9 +1026,9 @@ pub(crate) fn day_number(day: &str) -> Option<i64> {
 /// Queues a written note for the brain: as its subject's, or (a household's store) as the owner's event said by that subject.
 fn ingest_note(db: &mut dyn Db, env: &dyn Env, subject: &str, key: &str, text: &str, at_ms: i64, now_ms: i64) -> Result<bool, MemoryError> {
     if env.all_subjects() && !subject.is_empty() && subject != own::ME {
-        return Ok(own::ingest(db, key, text, at_ms, SECTION, subject, "me", now_ms)?);
+        return own::ingest(db, key, text, at_ms, SECTION, subject, "me", now_ms);
     }
-    Ok(own::ingest_about(db, subject, key, text, at_ms, SECTION, now_ms)?)
+    own::ingest_about(db, subject, key, text, at_ms, SECTION, now_ms)
 }
 
 fn search(db: &mut dyn Db, env: &dyn Env, args: &Value, models: &mut Models, after: &mut After, gate: &mut Gate, cfg: &Config) -> Result<Value, MemoryError> {
