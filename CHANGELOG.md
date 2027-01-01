@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.4
 
 - **Move a whole store**: notes, facts, the history of corrections and the stored vectors, as JSON lines in pages. `smriti move-out FILE`
   and `smriti move-in FILE` (into an empty store); on Cloudflare `POST /v1/admin/export-store` and `/v1/admin/import-store` with the
@@ -10,6 +10,7 @@
   notes are stored and searchable, and their facts are extracted on a later day.
 - **Library**: `smriti_mcp::transfer`, `brain_asks_capped`, `brain_step_capped`, `brain_state_capped`, `extractions_today`,
   `smriti_server::hookcfg::instantiate_for`.
+- The crates and the Worker package are version 0.7.4.
 
 ## 0.7.3
 
