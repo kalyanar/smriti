@@ -109,8 +109,9 @@ fn rows(db: &mut dyn Db, sql: &str, p: &[Sql]) -> Result<Vec<Vec<Sql>>> {
 
 /// Up to [`KNOWN`] current facts nearest to the batch: those of the notes its words find (by index), and the newest few,
 /// ordered by the words they share with it. Returns the block for the prompt, or nothing when the store has no fact.
-pub fn known(db: &mut dyn Db, batch: &str) -> Result<String> {
-    const WHERE: &str = "subject = ? AND valid_until_ms IS NULL AND status NOT IN ('rejected', 'merged') AND extractor != 'brain-model@1/assistant'";
+pub fn known(db: &mut dyn Db, batch: &str, group: &str) -> Result<String> {
+    // Only facts of notes marked as the batch's are shown to the model.
+    let where_ = format!("subject = ? AND valid_until_ms IS NULL AND status NOT IN ('rejected', 'merged') AND extractor != 'brain-model@1/assistant' AND {} = ?", crate::store::group_sql("smr_fact.source"));
     let mut found: Vec<(i64, String)> = Vec::new();
     let take = |r: &[Vec<Sql>], found: &mut Vec<(i64, String)>| {
         for x in r {
@@ -120,7 +121,7 @@ pub fn known(db: &mut dyn Db, batch: &str) -> Result<String> {
             }
         }
     };
-    let newest = rows(db, &format!("SELECT id, claim FROM smr_fact WHERE {WHERE} ORDER BY id DESC LIMIT 20"), &[ME.into()])?;
+    let newest = rows(db, &format!("SELECT id, claim FROM smr_fact WHERE {where_} ORDER BY id DESC LIMIT 20"), &[ME.into(), group.into()])?;
     if newest.is_empty() {
         return Ok(String::new());
     }
@@ -129,7 +130,7 @@ pub fn known(db: &mut dyn Db, batch: &str) -> Result<String> {
     let sections: Vec<&str> = sections.iter().map(String::as_str).collect();
     let words: String = batch.chars().take(1_500).collect();
     for h in crate::store::search(db, &cfg, &words, None, &sections, 12)?.hits {
-        let r = rows(db, &format!("SELECT id, claim FROM smr_fact WHERE {WHERE} AND source = ? LIMIT 8"), &[ME.into(), format!("note:{}", h.key).as_str().into()])?;
+        let r = rows(db, &format!("SELECT id, claim FROM smr_fact WHERE {where_} AND source = ? LIMIT 8"), &[ME.into(), group.into(), format!("note:{}", h.key).as_str().into()])?;
         take(&r, &mut found);
     }
     take(&newest, &mut found);
@@ -170,10 +171,11 @@ pub fn op(op: &str, target: &str) -> Op {
 /// Whether the model may end or join the known fact `target` from a message of `at_ms`: a current fact of this person's,
 /// in the same section, about the same person, not confirmed by anyone, not newer than the message and not from it.
 pub fn may_touch(db: &mut dyn Db, target: i64, section: &str, entity: &str, cite: &str, at_ms: i64) -> Result<bool> {
+    let group = crate::store::group_of(db, cite)?;
     Ok(!rows(
         db,
-        "SELECT 1 FROM smr_fact WHERE id = ? AND subject = ? AND section = ? AND entity = ? AND status = 'proposed' AND valid_until_ms IS NULL AND valid_from_ms <= ? AND source != ?",
-        &[target.into(), ME.into(), section.into(), entity.into(), at_ms.into(), cite.into()],
+        &format!("SELECT 1 FROM smr_fact WHERE id = ? AND subject = ? AND section = ? AND entity = ? AND status = 'proposed' AND valid_until_ms IS NULL AND valid_from_ms <= ? AND source != ? AND {} = ?", crate::store::group_sql("smr_fact.source")),
+        &[target.into(), ME.into(), section.into(), entity.into(), at_ms.into(), cite.into(), group.as_str().into()],
     )?
     .is_empty())
 }

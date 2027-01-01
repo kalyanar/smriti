@@ -8,7 +8,7 @@
 //! Hooks ([`crate::hooks`]) are the extension mechanism: they see the targets, may narrow the scope, and filter results.
 use crate::Scopes;
 use smriti_memory::Db;
-pub use smriti_memory::store::{OWN_SUBJECT, Scope};
+pub use smriti_memory::store::{Marks, OWN_SUBJECT, Rule, Scope};
 
 /// What a call is about. `subject` is never empty when a note is meant (a note stored without one counts as [`OWN_SUBJECT`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,35 +35,95 @@ impl Access {
     }
     /// A scope that limits nothing is no scope.
     pub fn normalized(mut self) -> Self {
-        if self.scope.as_ref().is_some_and(|s| s.subjects.is_none() && s.kinds.is_none()) {
+        if self.scope.as_ref().is_some_and(Scope::is_open) {
             self.scope = None;
         }
         self
     }
 }
 
-/// The scope a call's `scope` argument names: `{subjects?: [string], kinds?: [string]}`. It can only narrow the connection's.
+/// Limits on a scope given as JSON: rules in a group, groups, entries in a list, and the length of an entry.
+const MAX_RULES: usize = 64;
+const MAX_GROUPS: usize = 16;
+const MAX_LIST: usize = 500;
+const MAX_VALUE: usize = 200;
+
+/// The scope a call's `scope` argument names: `{subjects?: [text], kinds?: [text], any_of?: [rule], and_any_of?: [[rule]]}`, where
+/// a rule is `{authors?, subjects?, labels?, origins?, keys?: [text], unlabelled?: bool}` and `authors`, `labels` and `origins`
+/// may hold `null` (a note that has none). A note must pass one rule of `any_of` and one of each list in `and_any_of` (how a
+/// host writes two scopes narrowed together). It can only narrow the connection's.
 pub fn parse_scope(v: &serde_json::Value) -> Result<Option<Scope>, String> {
-    let bad = || "scope must be {subjects?: [text], kinds?: [text]}".to_string();
+    let bad = || "scope must be {subjects?: [text], kinds?: [text], any_of?: [{authors?, subjects?, labels?, origins?, keys?, unlabelled?}]}".to_string();
     if v.is_null() {
         return Ok(None);
     }
     let o = v.as_object().ok_or_else(bad)?;
-    if o.keys().any(|k| k != "subjects" && k != "kinds") {
+    if o.keys().any(|k| !matches!(k.as_str(), "subjects" | "kinds" | "any_of" | "and_any_of")) {
         return Err(bad());
     }
-    let list = |name: &str| -> Result<Option<Vec<String>>, String> {
-        match o.get(name) {
-            None | Some(serde_json::Value::Null) => Ok(None),
-            Some(serde_json::Value::Array(a)) if a.len() <= 500 => a
-                .iter()
-                .map(|x| x.as_str().filter(|s| s.len() <= 64).map(String::from).ok_or_else(bad))
-                .collect::<Result<_, _>>()
-                .map(Some),
-            _ => Err(bad()),
-        }
+    let group = |v: &serde_json::Value| -> Result<Vec<Rule>, String> {
+        v.as_array().filter(|a| a.len() <= MAX_RULES).ok_or_else(bad)?.iter().map(|r| rule(r).ok_or_else(bad)).collect()
     };
-    Ok(Some(Scope { subjects: list("subjects")?, kinds: list("kinds")?, ..Scope::default() }))
+    let mut any_of = Vec::new();
+    if let Some(g) = o.get("any_of").filter(|v| !v.is_null()) {
+        any_of.push(group(g)?);
+    }
+    if let Some(more) = o.get("and_any_of").filter(|v| !v.is_null()) {
+        for g in more.as_array().filter(|a| a.len() <= MAX_GROUPS).ok_or_else(bad)? {
+            any_of.push(group(g)?);
+        }
+    }
+    Ok(Some(Scope { subjects: texts(o.get("subjects")).ok_or_else(bad)?, kinds: texts(o.get("kinds")).ok_or_else(bad)?, any_of, ..Scope::default() }))
+}
+/// A list of texts or nulls, `Some(None)` when it is absent; `None` when it is something else.
+fn values(v: Option<&serde_json::Value>) -> Option<Option<Vec<Option<String>>>> {
+    match v {
+        None | Some(serde_json::Value::Null) => Some(None),
+        Some(serde_json::Value::Array(a)) if a.len() <= MAX_LIST => a
+            .iter()
+            .map(|x| if x.is_null() { Some(None) } else { x.as_str().filter(|s| s.len() <= MAX_VALUE).map(|s| Some(s.to_string())) })
+            .collect::<Option<_>>()
+            .map(Some),
+        _ => None,
+    }
+}
+fn texts(v: Option<&serde_json::Value>) -> Option<Option<Vec<String>>> {
+    match values(v)? {
+        None => Some(None),
+        Some(list) => list.into_iter().collect::<Option<Vec<_>>>().map(Some),
+    }
+}
+fn rule(v: &serde_json::Value) -> Option<Rule> {
+    let o = v.as_object()?;
+    if o.keys().any(|k| !matches!(k.as_str(), "authors" | "subjects" | "labels" | "origins" | "keys" | "unlabelled")) {
+        return None;
+    }
+    let unlabelled = match o.get("unlabelled") {
+        None => false,
+        Some(b) => b.as_bool()?,
+    };
+    Some(Rule { authors: values(o.get("authors"))?, subjects: texts(o.get("subjects"))?, labels: values(o.get("labels"))?, origins: values(o.get("origins"))?, keys: texts(o.get("keys"))?, unlabelled })
+}
+
+/// A scope as [`parse_scope`] reads it (time limits aside), as a hook is told it.
+pub fn scope_value(s: &Scope) -> serde_json::Value {
+    use serde_json::json;
+    let rule = |r: &Rule| {
+        let mut v = json!({});
+        if let Some(l) = &r.authors { v["authors"] = json!(l) }
+        if let Some(l) = &r.subjects { v["subjects"] = json!(l) }
+        if let Some(l) = &r.labels { v["labels"] = json!(l) }
+        if let Some(l) = &r.origins { v["origins"] = json!(l) }
+        if let Some(l) = &r.keys { v["keys"] = json!(l) }
+        if r.unlabelled { v["unlabelled"] = true.into() }
+        v
+    };
+    let mut groups = s.any_of.iter().map(|g| g.iter().map(rule).collect::<Vec<_>>());
+    let mut v = json!({"subjects": s.subjects, "kinds": s.kinds});
+    if let Some(first) = groups.next() { v["any_of"] = json!(first) }
+    let rest: Vec<_> = groups.collect();
+    if !rest.is_empty() { v["and_any_of"] = json!(rest) }
+    v
 }
 
 /// What a call runs under: the scope it may see, and (when hooks are in play) the chain and the call's state, so that the

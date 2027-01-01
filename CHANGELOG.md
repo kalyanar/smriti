@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- **Host-set labels and a scope filter**: notes take an `author`, a `label` and an `origin`, set by the host and returned by item, search,
+  export and a store move; `memory_update {key, label}` changes a label alone. A scope may carry `any_of` rules over authors, subjects,
+  labels, origins and keys, applied inside the store before ranking; a note with no label is hidden unless a rule says so (docs/HOOKS.md).
+- **Derived content follows its notes**: facts, takes, contradictions, people and pages are returned only when what they rest on passes the
+  scope, and carry the strictest label (`SMRITI_LABEL_ORDER`). The brain does not read differently marked notes in one model call. With
+  `any_of`, `memory_facts`, `memory_people`, `memory_pages` and `memory_answer` can stay on.
+- Fixed: on Cloudflare, the notes sent to the chat model for `memory_answer` (and to a reranker) now respect the call's own `scope` and, for
+  the reranker, the hooks' scope.
+- Existing stores gain the three columns, empty, when opened.
+- For library users: `Scope` has a new field `any_of`, `Item` and `Hit` have `marks`, and `Env` has `label_order` (defaulted). An add-on that
+  filtered with `Scope::allows` must use `allows_note` or `Scope::clause`.
+
 ## 0.7.4
 
 - **Move a whole store**: notes, facts, the history of corrections and the stored vectors, as JSON lines in pages. `smriti move-out FILE`

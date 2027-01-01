@@ -21,7 +21,7 @@ use alloc::vec::Vec;
 pub const TOKENIZE: &str = "porter unicode61 categories 'L* N* Co M*'";
 
 pub const SCHEMA: [&str; 8] = [
-    "CREATE TABLE IF NOT EXISTS smriti_mem_item(id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, subject TEXT NOT NULL DEFAULT '', section INTEGER NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, keys TEXT NOT NULL DEFAULT '', valid_from_ms INTEGER NOT NULL, valid_to_ms INTEGER, superseded_by TEXT, state INTEGER NOT NULL DEFAULT 0, vec INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS smriti_mem_item(id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, subject TEXT NOT NULL DEFAULT '', section INTEGER NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, keys TEXT NOT NULL DEFAULT '', valid_from_ms INTEGER NOT NULL, valid_to_ms INTEGER, superseded_by TEXT, state INTEGER NOT NULL DEFAULT 0, vec INTEGER NOT NULL DEFAULT 0, author TEXT, label TEXT, origin TEXT)",
     "CREATE TABLE IF NOT EXISTS smriti_mem_section(code INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)",
     "CREATE VIRTUAL TABLE IF NOT EXISTS smriti_mem_fts USING fts5(body, keys, content='smriti_mem_item', content_rowid='id', tokenize=\"porter unicode61 categories 'L* N* Co M*'\")",
     "CREATE TABLE IF NOT EXISTS smriti_mem_vec(seg INTEGER PRIMARY KEY, dim INTEGER NOT NULL, tags BLOB NOT NULL, vecs BLOB NOT NULL)",
@@ -95,6 +95,115 @@ pub struct Scope {
     pub until_ms: Option<i64>,
     /// Only notes whose time of day (UTC) is in `[start, end)` milliseconds since midnight; `start > end` wraps past midnight.
     pub time_of_day: Option<(i64, i64)>,
+    /// Rules on who wrote a note and how the host marked it. A note must pass at least one rule of every group (two scopes
+    /// narrowed together keep both their groups). No group: no limit. An empty group: nothing.
+    pub any_of: Vec<Vec<Rule>>,
+}
+
+/// One way a note may be seen: every list that is given must hold the note's value (`None` in a list stands for a note that
+/// has none), and a note with no label is admitted only with `unlabelled` (or `None` in `labels`). A rule that names no list
+/// admits nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Rule {
+    pub authors: Option<Vec<Option<String>>>,
+    pub subjects: Option<Vec<String>>,
+    pub labels: Option<Vec<Option<String>>>,
+    pub origins: Option<Vec<Option<String>>>,
+    pub keys: Option<Vec<String>>,
+    pub unlabelled: bool,
+}
+impl Rule {
+    fn empty(&self) -> bool {
+        self.authors.is_none() && self.subjects.is_none() && self.labels.is_none() && self.origins.is_none() && self.keys.is_none()
+    }
+    /// Whether the rule admits a note with this key, subject (empty: [`OWN_SUBJECT`]) and marks.
+    pub fn admits(&self, key: &str, subject: &str, marks: &Marks) -> bool {
+        let subject = if subject.is_empty() { OWN_SUBJECT } else { subject };
+        let holds = |list: &Option<Vec<Option<String>>>, v: &Option<String>| list.as_ref().is_none_or(|l| l.contains(v));
+        let label = match &marks.label {
+            Some(_) => holds(&self.labels, &marks.label),
+            None => self.unlabelled || self.labels.as_ref().is_some_and(|l| l.contains(&None)),
+        };
+        !self.empty()
+            && label
+            && holds(&self.authors, &marks.author)
+            && holds(&self.origins, &marks.origin)
+            && self.subjects.as_ref().is_none_or(|l| l.iter().any(|x| x == subject))
+            && self.keys.as_ref().is_none_or(|l| l.iter().any(|x| x == key))
+    }
+    /// The rule as one SQL term over `i`. Each list is one JSON parameter: a host may bind only so many.
+    fn sql(&self, params: &mut Vec<Sql>) -> String {
+        if self.empty() {
+            return "0".into();
+        }
+        let mut terms: Vec<String> = Vec::new();
+        let mut within = |column: &str, values: Vec<&str>, null: bool| {
+            params.push(Sql::Text(json_list(&values)));
+            let listed = format!("{column} IN (SELECT value FROM json_each(?))");
+            // `IN` of a NULL column is unknown, which a NOT around the clause would keep unknown.
+            if null { format!("({column} IS NULL OR {listed})") } else { format!("COALESCE({listed}, 0)") }
+        };
+        fn marked(list: &[Option<String>]) -> (Vec<&str>, bool) {
+            (list.iter().flatten().map(String::as_str).collect(), list.contains(&None))
+        }
+        match &self.labels {
+            Some(l) => {
+                let (values, null) = marked(l);
+                terms.push(within("i.label", values, null || self.unlabelled));
+            }
+            None if !self.unlabelled => terms.push("i.label IS NOT NULL".into()),
+            None => {}
+        }
+        for (column, list) in [("i.author", &self.authors), ("i.origin", &self.origins)] {
+            if let Some(l) = list {
+                let (values, null) = marked(l);
+                terms.push(within(column, values, null));
+            }
+        }
+        if let Some(l) = &self.subjects {
+            terms.push(within("COALESCE(NULLIF(i.subject, ''), 'me')", l.iter().map(String::as_str).collect(), false));
+        }
+        if let Some(l) = &self.keys {
+            terms.push(within("i.key", l.iter().map(String::as_str).collect(), false));
+        }
+        if terms.is_empty() { "1".into() } else { format!("({})", terms.join(" AND ")) }
+    }
+}
+fn json_list(values: &[&str]) -> String {
+    let mut out = String::from("[");
+    for (n, v) in values.iter().enumerate() {
+        if n > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        for c in v.chars() {
+            match c {
+                '"' | '\\' => {
+                    out.push('\\');
+                    out.push(c);
+                }
+                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+    }
+    out.push(']');
+    out
+}
+
+/// What the host says about a note: who wrote it, how it is classed and where its content came from. Smriti stores them and
+/// filters by them; it gives them no meaning of its own.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Marks {
+    pub author: Option<String>,
+    pub label: Option<String>,
+    pub origin: Option<String>,
+}
+impl Marks {
+    pub fn is_empty(&self) -> bool {
+        self.author.is_none() && self.label.is_none() && self.origin.is_none()
+    }
 }
 impl Scope {
     /// Whether a note with this subject (empty: [`OWN_SUBJECT`]) and kind is inside.
@@ -102,6 +211,18 @@ impl Scope {
         let subject = if subject.is_empty() { OWN_SUBJECT } else { subject };
         self.subjects.as_ref().is_none_or(|v| v.iter().any(|x| x == subject))
             && self.kinds.as_ref().is_none_or(|v| v.iter().any(|x| x == kind))
+    }
+    /// Whether a note with this key (empty: not written yet), subject, kind and marks is inside (time limits aside).
+    pub fn allows_marked(&self, key: &str, subject: &str, kind: &str, marks: &Marks) -> bool {
+        self.allows(subject, kind) && self.any_of.iter().all(|g| g.iter().any(|r| r.admits(key, subject, marks)))
+    }
+    /// Whether the stored note is inside (time limits aside).
+    pub fn allows_note(&self, item: &Item) -> bool {
+        self.allows_marked(&item.key, &item.subject, &item.kind, &item.marks)
+    }
+    /// Whether this limits nothing.
+    pub fn is_open(&self) -> bool {
+        *self == Scope::default()
     }
     /// Whether a note time (ms since the epoch) is inside the time limits.
     pub fn in_window(&self, t: i64) -> bool {
@@ -124,6 +245,7 @@ impl Scope {
             since_ms: self.since_ms.into_iter().chain(other.since_ms).max(),
             until_ms: self.until_ms.into_iter().chain(other.until_ms).min(),
             time_of_day: self.time_of_day.or(other.time_of_day),
+            any_of: self.any_of.iter().chain(&other.any_of).cloned().collect(),
         }
     }
     /// ` AND ...` terms over a `smriti_mem_item` aliased `i`, with their parameters; empty when nothing is limited.
@@ -153,6 +275,14 @@ impl Scope {
             sql.push_str(&if a <= b { format!(" AND {day} >= ? AND {day} < ?") } else { format!(" AND ({day} >= ? OR {day} < ?)") });
             params.push(Sql::Int(a));
             params.push(Sql::Int(b));
+        }
+        for group in &self.any_of {
+            let rules: Vec<String> = group.iter().map(|r| r.sql(&mut params)).collect();
+            if rules.is_empty() {
+                sql.push_str(" AND 0");
+            } else {
+                sql.push_str(&format!(" AND ({})", rules.join(" OR ")));
+            }
         }
         (sql, params)
     }
@@ -209,6 +339,7 @@ pub struct Item {
     pub state: State,
     pub superseded_by: Option<String>,
     pub has_vector: bool,
+    pub marks: Marks,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -246,6 +377,7 @@ pub struct Hit {
     pub kind: String,
     pub body: String,
     pub valid_from_ms: i64,
+    pub marks: Marks,
     /// The fused score.
     pub score: f64,
     /// 1-based rank in each leg's candidates, where it was one.
@@ -295,6 +427,12 @@ pub fn create(db: &mut dyn Db) -> Result<()> {
     ]);
     for statement in all.into_iter().flatten() {
         db.exec(statement, &[])?;
+    }
+    // A store made before a note had an author, a label and an origin gains the columns, empty.
+    for column in ["author", "label", "origin"] {
+        if db.query(&format!("SELECT {column} FROM smriti_mem_item LIMIT 0"), &[]).is_err() {
+            db.exec(&format!("ALTER TABLE smriti_mem_item ADD COLUMN {column} TEXT"), &[])?;
+        }
     }
     secure_index(db);
     Ok(())
@@ -388,14 +526,53 @@ fn item_of(row: &[Sql]) -> Result<Item> {
         },
         superseded_by: row.get(10).and_then(Sql::text).map(str::to_string),
         has_vector: int(11)? == 1,
+        marks: Marks {
+            author: row.get(12).and_then(Sql::text).map(str::to_string),
+            label: row.get(13).and_then(Sql::text).map(str::to_string),
+            origin: row.get(14).and_then(Sql::text).map(str::to_string),
+        },
     })
 }
-const ITEM: &str = "SELECT i.id, i.key, i.subject, s.name, i.kind, i.body, i.keys, i.valid_from_ms, i.valid_to_ms, i.state, i.superseded_by, i.vec FROM smriti_mem_item i JOIN smriti_mem_section s ON s.code = i.section";
+const ITEM: &str = "SELECT i.id, i.key, i.subject, s.name, i.kind, i.body, i.keys, i.valid_from_ms, i.valid_to_ms, i.state, i.superseded_by, i.vec, i.author, i.label, i.origin FROM smriti_mem_item i JOIN smriti_mem_section s ON s.code = i.section";
 
 /// A note by key, in whatever state.
 pub fn get(db: &mut dyn Db, key: &str) -> Result<Option<Item>> {
     let rows = db.query(&format!("{ITEM} WHERE i.key = ?"), &[key.into()])?;
     rows.first().map(|r| item_of(r)).transpose()
+}
+
+/// Sets what the host says about the note at `key`, replacing all three.
+pub fn set_marks(db: &mut dyn Db, key: &str, marks: &Marks) -> Result<()> {
+    let text = |v: &Option<String>| v.as_deref().map_or(Sql::Null, Into::into);
+    db.exec("UPDATE smriti_mem_item SET author = ?, label = ?, origin = ? WHERE key = ?", &[text(&marks.author), text(&marks.label), text(&marks.origin), key.into()])?;
+    Ok(())
+}
+
+/// An SQL expression for the key of the note a `note:<key>` or `event:<key>` reference in `column` rests on.
+pub fn note_of_sql(column: &str) -> String {
+    // Without events there are only `note:` references (and no events table to name).
+    let event = if cfg!(feature = "time") { format!("(SELECT e.note FROM smriti_mem_event e WHERE e.key = substr({column}, 7))") } else { "NULL".into() };
+    format!("(CASE WHEN {column} LIKE 'note:%' THEN substr({column}, 6) ELSE {event} END)")
+}
+
+/// An SQL expression naming the group of the note a reference rests on: empty for a note with no marks, else its subject and
+/// marks. What the brain derives never draws on two groups at once, so that no scope can be shown words of a hidden note.
+pub fn group_sql(column: &str) -> String {
+    let note = note_of_sql(column);
+    format!("COALESCE((SELECT CASE WHEN g.author IS NULL AND g.label IS NULL AND g.origin IS NULL THEN '' ELSE json_array(COALESCE(NULLIF(g.subject, ''), 'me'), g.author, g.label, g.origin) END FROM smriti_mem_item g WHERE g.key = {note}), '')")
+}
+
+/// The group (see [`group_sql`]) of a `note:` or `event:` reference.
+pub fn group_of(db: &mut dyn Db, reference: &str) -> Result<String> {
+    let rows = db.query(&format!("SELECT {} FROM (SELECT ? AS r)", group_sql("r")), &[reference.into()])?;
+    Ok(rows.first().and_then(|r| r.first()).and_then(Sql::text).unwrap_or("").to_string())
+}
+
+/// An SQL condition, with its parameters, that the note a reference in `column` rests on is live and inside `scope`.
+pub fn visible_sql(column: &str, scope: &Scope) -> (String, Vec<Sql>) {
+    let (limit, params) = scope.clause();
+    let note = note_of_sql(column);
+    (format!("EXISTS (SELECT 1 FROM smriti_mem_item i WHERE i.key = {note} AND i.state = 0{limit})"), params)
 }
 
 fn check_note(cfg: &Config, note: &Note) -> Result<()> {
@@ -604,6 +781,7 @@ pub fn missing_round(db: &mut dyn Db, limit: usize, gap_ms: i64) -> Result<Vec<(
     let mut todo = missing_vectors(db, limit)?;
     let mut any = false;
     for (id, text) in &mut todo {
+        // A message marked otherwise than the one before it is embedded alone: its vector must not carry the other's words.
         if let Some(prev) = crate::context::previous(db, *id, gap_ms)? {
             let short: String = prev.chars().take(2000).collect();
             *text = format!("{short}\n{text}");
@@ -1083,7 +1261,7 @@ fn search_inner(
         if !sections.contains(&item.section.as_str()) {
             continue;
         }
-        if scope.is_some_and(|sc| !sc.allows(&item.subject, &item.kind) || !sc.in_window(item.valid_from_ms)) {
+        if scope.is_some_and(|sc| !sc.allows_note(&item) || !sc.in_window(item.valid_from_ms)) {
             continue;
         }
         let keyword_rank = kw.iter().position(|x| x.0 == id);
@@ -1094,6 +1272,7 @@ fn search_inner(
             kind: item.kind,
             body: item.body,
             valid_from_ms: item.valid_from_ms,
+            marks: item.marks,
             score,
             keyword_rank: keyword_rank.map(|r| r as u32 + 1),
             vector_rank: vec_ids.iter().position(|x| *x == id).map(|r| r as u32 + 1),

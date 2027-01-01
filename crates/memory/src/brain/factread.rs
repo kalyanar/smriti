@@ -170,7 +170,7 @@ pub fn drop_vector(db: &mut dyn Db, subject: &str, id: i64) -> Result<()> {
 
 /// The `k` facts nearest the question's vector, each with its cosine, and the cosine of every fact in `also`. One pass
 /// over the vector rows.
-fn nearest(db: &mut dyn Db, space: Space, q: &[f32], k: usize, also: &[i64]) -> Result<(Vec<i64>, BTreeMap<i64, f64>)> {
+fn nearest(db: &mut dyn Db, space: Space, q: &[f32], k: usize, also: &[i64], within: Option<&BTreeSet<i64>>) -> Result<(Vec<i64>, BTreeMap<i64, f64>)> {
     let mut cosines = BTreeMap::new();
     if q.len() < space.dim || space.scale <= 0.0 || stored_tag(db)?.is_none_or(|t| t != space.tag()) {
         return Ok((Vec::new(), cosines));
@@ -186,7 +186,15 @@ fn nearest(db: &mut dyn Db, space: Space, q: &[f32], k: usize, also: &[i64]) -> 
         if let Some((dim, tags, vecs)) = segment(db, ME, seg)?
             && dim == space.dim
         {
+            let before = best.len();
             vector::scan_segment(&qi, seg * SEGMENT, &tags, &vecs, dim, &allowed, &mut best);
+            if let Some(ids) = within {
+                // A fact outside the scope takes none of the places.
+                let mut at = before;
+                while at < best.len() {
+                    if ids.contains(&best[at].0) { at += 1; } else { best.swap_remove(at); }
+                }
+            }
             best = vector::top(best, k);
             let wanted: Vec<i64> = also.iter().copied().filter(|id| id / SEGMENT == seg).collect();
             if wanted.is_empty() {
@@ -386,6 +394,16 @@ pub fn spread(db: &mut dyn Db, facts: Vec<Fact>, cos: usize, words: usize) -> Re
 /// `notes` are the keys of the hybrid search's hits, best first; `vector` is the question's, with the space it lives in.
 pub fn select(db: &mut dyn Db, question: &str, notes: &[String], vector: Option<(Space, &[f32])>, scope: Option<&Scope>) -> Result<Vec<Fact>> {
     let list = wants_list(question);
+    // Under a scope, the facts of notes outside it are not candidates at all: they are neither read, scored nor ranked.
+    let within: Option<BTreeSet<i64>> = match scope {
+        Some(s) => {
+            let (visible, mut params) = crate::store::visible_sql("f.source", s);
+            params.insert(0, ME.into());
+            Some(rows(db, &format!("SELECT f.id FROM smr_fact f WHERE f.subject = ? AND {visible}"), &params)?.iter().map(|r| int(r, 0)).collect())
+        }
+        None => None,
+    };
+    let inside = |id: &i64| within.as_ref().is_none_or(|w| w.contains(id));
     let assistant = if asks_assistant(question) { ASSISTANT_ASKED } else { ASSISTANT_OTHER };
     const COLS: &str = "SELECT id, claim, source, valid_until_ms, extractor = 'brain-model@1/assistant' FROM smr_fact WHERE";
     let mut said_by_assistant: BTreeSet<i64> = BTreeSet::new();
@@ -393,6 +411,9 @@ pub fn select(db: &mut dyn Db, question: &str, notes: &[String], vector: Option<
     let mut note_rank: BTreeMap<i64, usize> = BTreeMap::new();
     for (rank, key) in notes.iter().take(NOTES).enumerate() {
         for r in rows(db, &format!("{COLS} subject = ? AND source = ? AND status NOT IN ('rejected', 'merged')"), &[ME.into(), format!("note:{key}").as_str().into()])? {
+            if !inside(&int(&r, 0)) {
+                continue;
+            }
             found.insert(int(&r, 0), (text(&r, 1), text(&r, 2), r.get(3).and_then(Sql::int)));
             if int(&r, 4) != 0 {
                 said_by_assistant.insert(int(&r, 0));
@@ -402,14 +423,14 @@ pub fn select(db: &mut dyn Db, question: &str, notes: &[String], vector: Option<
     }
     let linked = named_facts(db, question)?;
     let rare: Vec<i64> = linked.iter().filter(|f| f.len() <= RARE).flatten().copied().collect();
-    let mut also: Vec<i64> = found.keys().copied().chain(rare.iter().copied()).collect();
+    let mut also: Vec<i64> = found.keys().copied().chain(rare.iter().copied().filter(&inside)).collect();
     also.sort_unstable();
     also.dedup();
     let (near, cosines) = match vector {
-        Some((space, q)) => nearest(db, space, q, if list { NEAR_LIST } else { NEAR }, &also)?,
+        Some((space, q)) => nearest(db, space, q, if list { NEAR_LIST } else { NEAR }, &also, within.as_ref())?,
         None => (Vec::new(), BTreeMap::new()),
     };
-    let more: BTreeSet<i64> = near.iter().chain(rare.iter()).copied().filter(|id| !found.contains_key(id)).collect();
+    let more: BTreeSet<i64> = near.iter().chain(rare.iter()).copied().filter(|id| !found.contains_key(id) && inside(id)).collect();
     if !more.is_empty() {
         let ids: Vec<String> = more.iter().map(ToString::to_string).collect();
         for r in rows(db, &format!("{COLS} subject = ? AND id IN ({}) AND status NOT IN ('rejected', 'merged')", ids.join(",")), &[ME.into()])? {
@@ -464,11 +485,21 @@ pub fn select(db: &mut dyn Db, question: &str, notes: &[String], vector: Option<
             _ => continue,
         };
         let Some(item) = crate::store::get(db, &key)? else { continue };
-        if item.state != crate::store::State::Live || scope.is_some_and(|s| !s.allows(&item.subject, &item.kind) || !s.in_window(item.valid_from_ms)) {
+        if item.state != crate::store::State::Live || scope.is_some_and(|s| !s.allows_note(&item) || !s.in_window(item.valid_from_ms)) {
             continue;
         }
+        // The day a fact stopped being so comes from the message that ended it: said only to one who may see that message.
+        let until_ms = match (scope, until_ms) {
+            (Some(s), Some(u)) => {
+                let ended_by = rows(db, "SELECT ended_by FROM smr_fact WHERE id = ?", &[id.into()])?.first().map_or_else(String::new, |r| text(r, 0));
+                let (visible, mut params) = crate::store::visible_sql("e.r", s);
+                params.insert(0, ended_by.as_str().into());
+                (ended_by.is_empty() || !rows(db, &format!("SELECT 1 FROM (SELECT ? AS r) e WHERE {visible}"), &params)?.is_empty()).then_some(*u)
+            }
+            _ => *until_ms,
+        };
         kept.push(w);
-        out.push(Fact { id, key, note_kind: item.kind, subject: item.subject, said_ms: item.valid_from_ms, claim: claim.clone(), until_ms: *until_ms, score });
+        out.push(Fact { id, key, note_kind: item.kind, subject: item.subject, said_ms: item.valid_from_ms, claim: claim.clone(), until_ms, score });
     }
     Ok(out)
 }

@@ -482,8 +482,13 @@ fn next_ask_at(db: &mut dyn Db, names: &Names, now_ms: i64, model: &str, ahead: 
             let mut msgs: Vec<Msg> = Vec::new();
             // The rows this unit takes: all of the batch, or fewer when their texts fill a call.
             let (mut taken, mut chars) = (0usize, 0usize);
+            let group = crate::store::group_of(db, &t(&batch[0], 3))?;
             for r in &batch {
                 if personal_store && chars >= personal::BATCH_CHARS {
+                    break;
+                }
+                // One call reads messages marked alike, so that no fact is worded with what another scope may not see.
+                if crate::store::group_of(db, &t(r, 3))? != group {
                     break;
                 }
                 taken += 1;
@@ -552,8 +557,8 @@ fn next_ask_at(db: &mut dyn Db, names: &Names, now_ms: i64, model: &str, ahead: 
             let mut user = String::new();
             if personal_store {
                 let all: String = msgs.iter().map(|m| m.text.as_str()).collect::<Vec<_>>().join("\n");
-                user.push_str(&personal::known(db, &all)?);
-                user.push_str(&context_lines(db, msgs[0].eid)?);
+                user.push_str(&personal::known(db, &all, &group)?);
+                user.push_str(&context_lines(db, msgs[0].eid, &group)?);
             }
             let mut lenses: Vec<String> = Vec::new();
             let mut told: Vec<String> = Vec::new();
@@ -737,11 +742,14 @@ fn next_ask_at(db: &mut dyn Db, names: &Names, now_ms: i64, model: &str, ahead: 
 }
 
 /// The messages just before a batch, so "it" and "she" are understood; no facts are taken from them.
-fn context_lines(db: &mut dyn Db, first: i64) -> Result<String> {
+fn context_lines(db: &mut dyn Db, first: i64, group: &str) -> Result<String> {
     let mut before = rows(db, "SELECT ref FROM smr_triage WHERE eid < ? AND subject = ? ORDER BY eid DESC LIMIT ?", &[first.into(), own::ME.into(), personal::CONTEXT_MSGS.into()])?;
     before.reverse();
     let mut out = String::new();
     for r in &before {
+        if crate::store::group_of(db, &t(r, 0))? != group {
+            continue;
+        }
         if let Some((text, _, _)) = page::load(db, &t(r, 0), true)? {
             out.push_str(&format!("CONTEXT: {}\n", cut(&text, personal::CONTEXT_TEXT)));
         }
@@ -758,13 +766,14 @@ fn pairs(db: &mut dyn Db, model: &str, after: i64, limit: i64) -> Result<Vec<Pai
     // Each fact (b) with only the JUDGE_WINDOW most recent earlier facts (a) of its entity within the date window, newest first.
     let r = rows(
         db,
-        "SELECT a.id, b.id, a.value_hash, b.value_hash, a.claim, b.claim, a.entity, a.section, b.section, a.attribute || '|' || lower(a.claim_unit), b.attribute || '|' || lower(b.claim_unit), a.attribute, b.attribute, a.valid_from_ms, b.valid_from_ms FROM smr_fact b JOIN smr_fact a \
+        &"SELECT a.id, b.id, a.value_hash, b.value_hash, a.claim, b.claim, a.entity, a.section, b.section, a.attribute || '|' || lower(a.claim_unit), b.attribute || '|' || lower(b.claim_unit), a.attribute, b.attribute, a.valid_from_ms, b.valid_from_ms FROM smr_fact b JOIN smr_fact a \
          ON a.id IN (SELECT x.id FROM smr_fact x WHERE x.subject = b.subject AND x.entity = b.entity AND x.id < b.id AND x.status NOT IN ('rejected', 'merged') \
                        AND b.valid_from_ms BETWEEN x.valid_from_ms - ?1 AND x.valid_from_ms + ?1 ORDER BY x.id DESC LIMIT ?6) \
-         WHERE b.id > ?7 AND b.status NOT IN ('rejected', 'merged') AND b.extractor != 'brain-model@1/assistant' AND a.value_hash != b.value_hash \
+         WHERE b.id > ?7 AND b.status NOT IN ('rejected', 'merged') AND b.extractor != 'brain-model@1/assistant' AND a.value_hash != b.value_hash AND {same} \
            AND NOT EXISTS (SELECT 1 FROM smr_judge_cache c WHERE c.hash_a = a.value_hash AND c.hash_b = b.value_hash AND c.model = ?2 AND c.prompt_version = ?3 AND c.truncation = ?4) \
            AND NOT EXISTS (SELECT 1 FROM smr_contradiction x WHERE x.subject = a.subject AND x.a = 'fact:' || a.id AND x.b = 'fact:' || b.id) \
-         ORDER BY b.id, a.id DESC LIMIT ?5",
+         ORDER BY b.id, a.id DESC LIMIT ?5"
+            .replace("{same}", &format!("{} = {}", crate::store::group_sql("a.source"), crate::store::group_sql("b.source"))),
         &[(PAIR_DAYS * DAY_MS).into(), model.into(), JUDGE_VERSION.into(), JUDGE_TRUNCATION.into(), limit.into(), JUDGE_WINDOW.into(), after.into()],
     )?;
     Ok(r.iter()

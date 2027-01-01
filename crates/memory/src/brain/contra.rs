@@ -67,7 +67,8 @@ pub fn typed(db: &mut dyn Db, subject: &str, now_ms: i64) -> Result<i64> {
     // amount before it). Two statements of different values with no dated change between them still overlap, and clash.
     let ended = "(SELECT MIN(c.valid_from_ms) FROM smr_fact c WHERE c.subject = smr_fact.subject \
          AND c.attribute = smr_fact.attribute AND lower(c.claim_unit) = lower(smr_fact.claim_unit) AND c.kind = 'change' \
-         AND c.status NOT IN ('rejected', 'merged') AND lower(c.claim_value) != lower(smr_fact.claim_value) AND c.valid_from_ms > smr_fact.valid_from_ms)";
+         AND c.status NOT IN ('rejected', 'merged') AND lower(c.claim_value) != lower(smr_fact.claim_value) AND c.valid_from_ms > smr_fact.valid_from_ms AND {same})";
+    let ended = ended.replace("{same}", &format!("{} = {}", crate::store::group_sql("c.source"), crate::store::group_sql("smr_fact.source")));
     db.exec(
         &format!("UPDATE smr_fact SET valid_until_ms = {ended} WHERE subject = ?1 AND attribute != '' AND claim_value != '' AND valid_until_ms IS NULL AND {ended} IS NOT NULL"),
         &[subject.into()],
@@ -77,10 +78,10 @@ pub fn typed(db: &mut dyn Db, subject: &str, now_ms: i64) -> Result<i64> {
     // a value said three times clashes once with a different one, not three times.
     let found = rows(
         db,
-        "SELECT a.id, b.id, a.entity, a.attribute, a.section, b.section, a.value_hash, b.value_hash FROM smr_fact a JOIN smr_fact b \
+        &"SELECT a.id, b.id, a.entity, a.attribute, a.section, b.section, a.value_hash, b.value_hash FROM smr_fact a JOIN smr_fact b \
          ON b.subject = a.subject AND b.attribute = a.attribute AND lower(b.claim_unit) = lower(a.claim_unit) AND b.id != a.id \
          WHERE a.subject = ?1 AND a.attribute NOT IN ('', 'result') AND a.status NOT IN ('rejected', 'merged') AND b.status NOT IN ('rejected', 'merged') \
-           AND a.claim_value != '' AND b.claim_value != '' AND lower(a.claim_value) != lower(b.claim_value) \
+           AND a.claim_value != '' AND b.claim_value != '' AND lower(a.claim_value) != lower(b.claim_value) AND {same} \
            AND (a.valid_from_ms < b.valid_from_ms OR (a.valid_from_ms = b.valid_from_ms AND a.id < b.id)) \
            AND a.valid_from_ms < COALESCE(b.valid_until_ms, 9223372036854775807) AND b.valid_from_ms < COALESCE(a.valid_until_ms, 9223372036854775807) \
            AND NOT EXISTS (SELECT 1 FROM smr_fact a2 WHERE a2.subject = a.subject AND a2.attribute = a.attribute \
@@ -90,7 +91,8 @@ pub fn typed(db: &mut dyn Db, subject: &str, now_ms: i64) -> Result<i64> {
                 AND lower(b2.claim_unit) = lower(b.claim_unit) AND lower(b2.claim_value) = lower(b.claim_value) AND b2.status NOT IN ('rejected', 'merged') AND b2.id != b.id \
                 AND b2.valid_from_ms >= a.valid_from_ms AND (b2.valid_from_ms < b.valid_from_ms OR (b2.valid_from_ms = b.valid_from_ms AND b2.id < b.id))) \
            AND NOT EXISTS (SELECT 1 FROM smr_contradiction x WHERE x.subject = a.subject AND ((x.a = 'fact:' || a.id AND x.b = 'fact:' || b.id) OR (x.a = 'fact:' || b.id AND x.b = 'fact:' || a.id))) \
-         ORDER BY b.id, a.id LIMIT ?2",
+         ORDER BY b.id, a.id LIMIT ?2"
+            .replace("{same}", &format!("{} = {}", crate::store::group_sql("a.source"), crate::store::group_sql("b.source"))),
         &[subject.into(), PER_PASS.into()],
     )?;
     for r in &found {

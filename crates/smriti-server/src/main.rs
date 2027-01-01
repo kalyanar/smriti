@@ -180,6 +180,9 @@ impl Env for Host {
     fn wants_deleted(&self) -> bool {
         NOTIFY.get().is_some()
     }
+    fn label_order(&self) -> Vec<String> {
+        smriti_mcp::marks::label_order(std::env::var("SMRITI_LABEL_ORDER").ok().as_deref())
+    }
 }
 
 /// The delete notification (docs/DELETE-WEBHOOK.md): set once at start when `SMRITI_DELETE_WEBHOOK_URL` is.

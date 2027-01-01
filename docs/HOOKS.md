@@ -168,7 +168,7 @@ What a hook is told about a call, and what it may do to it:
   - one existing note (`memory_item`, `memory_update`, `memory_forget`): that note's own kind, subject and key, which only Smriti knows;
   - a note about to be written (`memory_remember`): the kind and subject being written, `id` empty; a call with `notes` lists each distinct kind and subject;
   - a call about no single note (`memory_search`, `memory_export`, `memory_answer`, and the brain tools): the list is empty.
-- **scope** `{subjects?: [text], kinds?: [text]}`: a limit on which notes can be seen. A missing list limits nothing; an empty list matches nothing. A note stored
+- **scope** `{subjects?: [text], kinds?: [text], any_of?: [rule]}`: a limit on which notes can be seen (`any_of`: see "Labels and the scope filter"). A missing list limits nothing; an empty list matches nothing. A note stored
   with no subject counts as `me`. A `before` hook may narrow `op.scope` (the effective scope is the intersection); it can never widen it.
 - **request id**: Smriti's id for one `tools/call` (a batch has one per call), the same in every stage.
 
@@ -176,6 +176,60 @@ What a hook is told about a call, and what it may do to it:
 narrowed by the call's own. A note outside it is not found (`memory_item`, `memory_update`, `memory_forget` answer "No note with that key"), is not in an export
 page, takes no place in a search's limit and is not counted. It is applied inside the query, before ranking and the result limit. An unknown key inside `scope`,
 or a list that is not a list of texts, is an error. The field is named `scope`: an unrecognised argument is ignored, so a gateway must not send it under another name.
+
+## Labels and the scope filter
+
+A host application can say three things about a note, and limit reads by them inside the store, so that a note a caller may not see is never
+read out, ranked, counted or sent to a model. Smriti stores these and matches them; it gives them no meaning of its own.
+
+| Field | Meaning | Set by |
+|---|---|---|
+| `author` (up to 200 bytes) | who wrote the note | `memory_remember` (per call, or per note of `notes`) |
+| `label` (up to 64 bytes) | the host's class for it, such as `private` | `memory_remember`; later `memory_update {key, label}`, with or without `text` |
+| `origin` (up to 200 bytes) | where the content came from, such as who issued a document | `memory_remember` |
+
+**They are the host's to set.** Smriti stores what a call with write access sends. A host that puts a model in front of the store must remove or
+overwrite these arguments (a `before` hook, or its gateway). `memory_update` copies all three to the new version. A `label` given to it applies to
+every version of the note; without `text` nothing else changes and the key stays. `memory_item`, `memory_search` hits, `memory_export` and a store
+move carry them; a note that has none shows no field.
+
+**Rules.** `scope.any_of` is a list of rules; a note must pass at least one:
+
+```json
+{"any_of": [
+  {"authors": ["ana"], "unlabelled": true},
+  {"subjects": ["kid"], "labels": ["daily", "school"]},
+  {"origins": ["ana"]},
+  {"keys": ["n/18c2-1a2b3c"], "unlabelled": true}
+]}
+```
+
+- A rule has any of `authors`, `subjects`, `labels`, `origins`, `keys`, `unlabelled`. Every list it names must hold the note's value. A list it
+  does not name is not tested.
+- `null` inside `authors`, `labels` or `origins` stands for a note that has none; without it, a note with none does not match that list.
+- **A note with no label is hidden unless a rule says so**, with `"unlabelled": true` or `null` in `labels`, whatever else the rule names.
+- A rule that names no list admits nothing; `any_of: []` admits nothing. A list of `keys` holds exact keys: a new version has a new key.
+- Two narrowings (the connection's, a hook's, the call's own `scope`) all hold: a note must pass one rule of each. In JSON the second and later
+  lists are `and_any_of: [[rule, ..], ..]`.
+- At most 64 rules in a list and 500 entries in a rule's list. A scope that cannot be read refuses the call.
+
+**Derived content.** A fact, take or contradiction is returned only when every note it rests on passes the scope. The brain never reads notes of
+different subject, author, label or origin in one model call, never compares or merges their facts, and does not embed a chat message together
+with one marked otherwise (notes with no author, label or origin are read together as before). A pages tool result sums and counts across the
+whole store, so pages are returned only to a scope that hides no live note; a person is listed only when every note that named them passes.
+With `any_of` in the scope, `memory_facts`, `memory_people` and `memory_pages` answer, filtered this way; a scope of only subjects, kinds or
+times refuses them as before. `memory_answer` works under any scope and offers the model only what passes (no compiled pages or disagreements).
+`memory_import_chat`, `memory_resolve`, `memory_person`, `memory_hint` and `memory_erase` stay refused to any limited connection. A write under a
+scope must be of a note the scope admits.
+
+What is derived carries the **strictest** label of its sources, and all their `authors` and `origins`. The order is the host's:
+`SMRITI_LABEL_ORDER=private,health,school` (strictest first; default `private`). A source with no label is stricter than any, so the result then has
+none; labels not listed rank after the listed ones, by name.
+
+**Limits.** The keyword index's word statistics cover the whole store, so hidden notes can move the order of visible ones, never their content.
+Changing a label does not run extraction again: a fact read earlier from another note, while the two were marked alike, keeps its words.
+
+An add-on's own queries must apply the scope they are given: `Scope::clause` (SQL) or `Scope::allows_note` and `Scope::in_window`.
 
 How the jobs of an access-control hook map onto stages:
 
@@ -189,9 +243,9 @@ How the jobs of an access-control hook map onto stages:
 
 ## Not covered
 
-- `memory_search` and `memory_export` are limited by scope; a rule finer than subject and kind belongs in `after`, which sees each note.
-- The brain's pages, facts and people carry no subject; a call limited by a scope or a hook does not get them, and `memory_answer` omits compiled pages and
-  disagreements when a scope or a hook is in play.
+- A rule finer than a scope can say belongs in `after`, which sees each note.
+- The brain's pages, facts and people carry no subject: a scope without `any_of` does not get them, and `memory_answer` omits compiled pages and
+  disagreements when a scope or a hook is in play. `after` is not asked about facts, pages or people; limit those with `any_of`.
 
 ## Shipped example hooks (`smriti_mcp::hooks::examples`)
 
@@ -332,7 +386,7 @@ about (`id` is empty for a new note; the list is empty for a call that touches n
 Reply (`200`):
 
 ```json
-{"verdict": "allow" | "deny", "reason": "string, for deny", "args": {..}, "scope": {"subjects": [..] | null, "kinds": [..] | null}}
+{"verdict": "allow" | "deny", "reason": "string, for deny", "args": {..}, "scope": {"subjects": [..] | null, "kinds": [..] | null, "any_of": [rule, ..]}}
 ```
 
 - `verdict` is required. Any other value, or none, is a failure (policy applies).

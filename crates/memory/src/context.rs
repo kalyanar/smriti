@@ -72,10 +72,17 @@ pub fn previous(db: &mut dyn Db, id: i64, gap_ms: i64) -> Result<Option<String>>
     let Some(r) = rows.first() else { return Ok(None) };
     let (Some(key), Some(at)) = (r.first().and_then(Sql::text), r.get(1).and_then(Sql::int)) else { return Ok(None) };
     let Some((tag, _)) = chat_line(key) else { return Ok(None) };
+    let own = format!("note:{key}");
     let rows = db.query("SELECT key, body, valid_from_ms FROM smriti_mem_item WHERE id >= ? AND id < ? AND state = 0 ORDER BY id DESC", &[(id - BACK).into(), id.into()])?;
-    Ok(rows.iter().find(|r| r.first().and_then(Sql::text).and_then(chat_line).is_some_and(|(t, _)| t == tag))
-        .filter(|r| at - r.get(2).and_then(Sql::int).unwrap_or(0) <= gap_ms)
-        .and_then(|r| r.get(1).and_then(Sql::text)).map(str::to_string))
+    let found = rows.iter().find(|r| r.first().and_then(Sql::text).and_then(chat_line).is_some_and(|(t, _)| t == tag))
+        .filter(|r| at - r.get(2).and_then(Sql::int).unwrap_or(0) <= gap_ms);
+    let Some(found) = found else { return Ok(None) };
+    // A message marked otherwise than this one is not read with it: a vector must not carry the other's words.
+    let before = format!("note:{}", found.first().and_then(Sql::text).unwrap_or_default());
+    if crate::store::group_of(db, &before)? != crate::store::group_of(db, &own)? {
+        return Ok(None);
+    }
+    Ok(found.get(1).and_then(Sql::text).map(str::to_string))
 }
 
 /// One block of consecutive messages: the hits it holds (positions in the ranked list given) and its lines in order.

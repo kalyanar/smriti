@@ -66,8 +66,8 @@ note is ever executed.
 | `memory_item {key, scope?}` | read | one note by key, with its state and whether it was replaced |
 | `memory_export {after?, limit?, scope?, since?, until?, time_of_day?}` | read | notes in id order, a page at a time (cursor `after`; at most 200); live and replaced, never forgotten |
 | `memory_answer {question, include_unverified?, scope?}` | read | one chat-model call over the best 6 notes; the answer must name the notes it rests on and may state no number they lack, else the result is `recorded:false` (not a guess). No note matches: no model call. Needs the chat role |
-| `memory_remember {text, kind?, subject?, at?, notes?}` | write | one note (or up to 100 as `notes`); returns its key. `subject` says whose note it is. No model call at write time |
-| `memory_update {key, text}` | write | replaces a note (old version kept as history under the same chain, `<key>:vN` for the new) |
+| `memory_remember {text, kind?, subject?, at?, author?, label?, origin?, notes?}` | write | one note (or up to 100 as `notes`); returns its key. `subject` says whose note it is. No model call at write time |
+| `memory_update {key, text?, label?}` | write | replaces a note (old version kept as history under the same chain, `<key>:vN` for the new); `label` alone changes the label of every version and keeps the key |
 | `memory_forget {key}` | write | forgets the note and every older version of it: bodies emptied, out of the index, key kept as a tombstone; what was copied or derived from it (event quotes, facts, pages, people only it named) is destroyed too |
 | `memory_erase {confirm}` | admin | destroys the whole store; `confirm` must be `erase everything`; see section 5 |
 
@@ -75,6 +75,9 @@ The README lists every argument. Also served (see `tools/list` for the schemas):
 
 `tools/list` shows a client only the tools its scopes allow. Not here: per-client grants and a same-client rule.
 One person owns one store; every authorised client may change any note.
+
+A host can mark notes (`author`, `label`, `origin`) and limit what a connection reads with `scope.any_of`; derived content follows its
+source notes, ordered by `SMRITI_LABEL_ORDER` (docs/HOOKS.md, "Labels and the scope filter").
 
 ## 3. Sign-in
 

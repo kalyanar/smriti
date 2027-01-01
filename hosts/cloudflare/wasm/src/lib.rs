@@ -25,6 +25,8 @@ thread_local! {
     /// This request asked for the notes it deletes (the shell has a delete webhook configured): see `Env::wants_deleted`.
     static WANT_DELETED: Cell<bool> = const { Cell::new(false) };
     static ALL_SUBJECTS: Cell<bool> = const { Cell::new(false) };
+    /// `SMRITI_LABEL_ORDER`, as the shell passes it.
+    static LABEL_ORDER: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 fn take(packed: u64) -> Vec<u8> {
@@ -135,6 +137,9 @@ impl Env for Host {
     fn all_subjects(&self) -> bool {
         ALL_SUBJECTS.with(Cell::get)
     }
+    fn label_order(&self) -> Vec<String> {
+        LABEL_ORDER.with(|o| smriti_mcp::marks::label_order(Some(&o.borrow())))
+    }
 }
 
 /// The answers a host fetched from its remote hooks: `{scope, calls: [{seq, name, deny?, args?, scope?}], answer_keys: [key] | null}` (see `hook_plan`).
@@ -170,6 +175,7 @@ fn serve(request: Value) -> Value {
     }
     WANT_DELETED.with(|w| w.set(request["delete_webhook"].as_bool() == Some(true)));
     ALL_SUBJECTS.with(|w| w.set(request["all_subjects"].as_bool() == Some(true)));
+    LABEL_ORDER.with(|o| *o.borrow_mut() = request["label_order"].as_str().unwrap_or("").to_string());
     // The shell embedded the call's text already (its model call is async); `embed` is that vector.
     let mut pre = request["embed"]["vector"].as_array().map(|a| Precomputed {
         model: request["embed"]["model"].as_str().unwrap_or("").to_string(),
@@ -339,7 +345,9 @@ fn job(op: &str, request: &Value) -> Value {
                 let tool = serde_json::from_str::<Value>(body).ok().filter(|m| m["method"] == "tools/call").map(|m| m["params"]["name"].clone());
                 if tool.is_some_and(|t| t == "memory_search" || t == "memory_answer") {
                     let mut models = Models { rerank: Some(&mut asked), embed: pre.as_mut().map(|p| p as &mut dyn smriti_memory::Embedder), chat: None, dim, brain: true, floor: request["floor"].as_f64().map(|f| f as f32), read: read_cfg(request) };
-                    smriti_mcp::handle(db, &Host, Scopes::parse(request["scopes"].as_str().unwrap_or("")), body, &mut models);
+                    // `scope`: what the hooks narrowed the call to, so that nothing outside it is sent to be scored.
+                    let mut access = Access { scopes: Scopes::parse(request["scopes"].as_str().unwrap_or("")), scope: parse_scope(&request["scope"]).map_err(MemoryError)? }.normalized();
+                    smriti_mcp::handle_with(db, &Host, &mut access, body, &mut models);
                 }
                 Ok(json!({"query":asked.question,"texts":asked.texts}))
             }
@@ -354,11 +362,14 @@ fn job(op: &str, request: &Value) -> Value {
                 let mut models = Models { rerank: rerank.as_mut().map(|r| r as &mut dyn Rerank), embed: pre.as_mut().map(|p| p as &mut dyn smriti_memory::Embedder), chat: None, dim, brain: true, floor: request["floor"].as_f64().map(|f| f as f32), read: read_cfg(request) };
                 let question = request["question"].as_str().unwrap_or("");
                 let now = unsafe { h_now() } as i64;
+                // `scope`: the call's own `scope` argument. Only notes inside it reach the model.
+                let own = parse_scope(&request["scope"]).map_err(MemoryError)?;
                 // With hooks (`auth`): `{"auth":{"scope":..,"candidates":true}}` lists the notes that would be offered,
                 // `{"auth":{"scope":..,"results":[key]}}` offers only those the hooks' `after` let through.
                 if let Some(auth) = request.get("auth").or(request.get("hooks")).filter(|a| a.is_object()) {
                     let scope = parse_scope(&auth["scope"]).map_err(MemoryError)?;
-                    let scope = scope.filter(|s| s.subjects.is_some() || s.kinds.is_some());
+                    let scope = match (scope, own) { (Some(a), Some(b)) => Some(a.narrow(&b)), (a, b) => a.or(b) };
+                    let scope = scope.filter(|s| !s.is_open());
                     let allowed: std::collections::BTreeSet<String> = auth["results"].as_array().into_iter().flatten().filter_map(|k| k.as_str().map(String::from)).collect();
                     let listing = auth["candidates"].as_bool() == Some(true);
                     let mut seen: Vec<Value> = Vec::new();
@@ -368,7 +379,10 @@ fn job(op: &str, request: &Value) -> Value {
                     let p = smriti_mcp::answer::prepare_with(db, &mut models, question, now, scope.as_ref(), Some(&mut filter))?;
                     return Ok(if listing { json!({"candidates":seen}) } else { json!({"notes":p.notes.len(),"messages":p.messages}) });
                 }
-                let p = smriti_mcp::answer::prepare(db, &mut models, question, now)?;
+                let p = match own.filter(|s| !s.is_open()) {
+                    Some(scope) => smriti_mcp::answer::prepare_with(db, &mut models, question, now, Some(&scope), None)?,
+                    None => smriti_mcp::answer::prepare(db, &mut models, question, now)?,
+                };
                 Ok(json!({"notes":p.notes.len(),"messages":p.messages}))
             }
             // Whether a chat reply is in the expected form: the shell retries once when it is not.

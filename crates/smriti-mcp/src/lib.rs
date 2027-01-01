@@ -10,12 +10,13 @@ pub mod access;
 pub mod cheap;
 mod facts;
 pub mod hooks;
+pub mod marks;
 pub mod model_hook;
 pub mod transfer;
 pub mod webhook;
 use access::{Access, Gate, Target};
 use hooks::{Chain, Op, OwnedTarget, Run};
-use smriti_memory::store::{OWN_SUBJECT, Scope};
+use smriti_memory::store::{Marks, OWN_SUBJECT, Scope};
 const MAX_IMPORT: usize = 200_000;
 use smriti_memory::brain::{self, own};
 use serde_json::{Value, json};
@@ -45,6 +46,11 @@ pub trait Env {
     /// in [`After::deleted`] and an erase does not read the notes it destroys.
     fn wants_deleted(&self) -> bool {
         false
+    }
+    /// The host's labels, strictest first: what is derived from several notes carries the strictest of their labels (see
+    /// [`marks::derived`]). A note with no label is stricter than any; labels not listed come after the listed ones.
+    fn label_order(&self) -> Vec<String> {
+        marks::label_order(None)
     }
     /// A household's store (several subjects, one assistant each): notes of every subject are read into facts, each attributed
     /// to its subject by name. Default no: the brain reads the owner's own notes only. A fact is still read only by a caller
@@ -461,8 +467,12 @@ fn s(desc: &str, max: usize) -> Value {
 }
 /// The optional `scope` argument of the read tools: it can only narrow what the call sees (docs/HOOKS.md).
 fn scope_prop() -> Value {
-    json!({"type":"object","description":"Optional: limit this call to some subjects and/or kinds of note (it can only narrow what the connection may see)",
-        "properties":{"subjects":{"type":"array","items":{"type":"string","maxLength":64},"maxItems":500},"kinds":{"type":"array","items":{"type":"string","maxLength":64},"maxItems":500}},"additionalProperties":false})
+    let texts = json!({"type":"array","items":{"type":"string","maxLength":200},"maxItems":500});
+    let marked = json!({"type":"array","items":{"type":["string","null"],"maxLength":200},"maxItems":500});
+    let rules = json!({"type":"array","maxItems":64,"items":{"type":"object","additionalProperties":false,"properties":{
+        "authors":marked,"subjects":texts,"labels":marked,"origins":marked,"keys":texts,"unlabelled":{"type":"boolean"}}}});
+    json!({"type":"object","description":"Optional: limit this call to some subjects, kinds, authors, labels, origins or keys of note (it can only narrow what the connection may see)",
+        "properties":{"subjects":texts,"kinds":texts,"any_of":rules,"and_any_of":{"type":"array","maxItems":16,"items":rules}},"additionalProperties":false})
 }
 /// The optional time arguments of the read tools (`since`, `until`, `time_of_day`), as properties for a schema.
 fn time_props(o: &mut serde_json::Map<String, Value>) {
@@ -524,13 +534,13 @@ const TOOLS: [Tool; 15] = [
         schema: || json!({"type":"object","properties":{"question":s("The question",512),"mode":{"type":"string","enum":["notes","snippets"],"description":"What the reader model is given per note: notes (whole, default) or snippets (the best-matching sentences, fewer prompt tokens)"},"context":{"type":"integer","minimum":0,"maximum":3,"description":"Chat messages read on each side of a matching one (default 0)"},"read":{"type":"string","enum":["notes","facts","auto"],"description":"What the reader model is given: auto (default: facts, then short pieces of notes), facts, or notes (mode and context apply to these)"},"read_mode":{"type":"string","enum":["plain","con"],"description":"con: the reader first notes what each dated note says, then answers"},"include_unverified":{"type":"boolean","description":"Also return, as `unverified`, what the model answered when the check refused it (for measuring the check; the refusal itself stands)","default":false},"scope":scope_prop()},"required":["question"]}) },
     Tool { name: "memory_pages", scope: READ, read_only: true, destructive: false,
         description: "The pages the brain built from the notes: one per person it found by name, one for you, and a profile. Every line of a page cites the note it rests on. With a slug, that page in full; without, the list.",
-        schema: || json!({"type":"object","properties":{"slug":s("A page's slug (from the list)",128)}}) },
+        schema: || json!({"type":"object","properties":{"slug":s("A page's slug (from the list)",128),"scope":scope_prop()}}) },
     Tool { name: "memory_people", scope: READ, read_only: true, destructive: false,
         description: "The people the brain knows by name (found in the notes, or added), with how many notes name each.",
-        schema: || json!({"type":"object","properties":{}}) },
+        schema: || json!({"type":"object","properties":{"scope":scope_prop()}}) },
     Tool { name: "memory_facts", scope: READ, read_only: true, destructive: false,
         description: "The facts the brain read from the notes (needs a chat model), each with the words it quotes and the note it rests on, and the contradictions it found between them. Proposals: nothing here is confirmed until you say so.",
-        schema: || json!({"type":"object","properties":{"limit":{"type":"integer","description":"At most this many (default 50, up to 200)","minimum":1,"maximum":200}}}) },
+        schema: || json!({"type":"object","properties":{"limit":{"type":"integer","description":"At most this many (default 50, up to 200)","minimum":1,"maximum":200},"scope":scope_prop()}}) },
     Tool { name: "memory_import_chat", scope: WRITE, read_only: false, destructive: false,
         description: "Import a WhatsApp chat export (the text of _chat.txt). Each note reads \"[date] Name: message\" (the speaker's name is kept), its sender is a person (unless it is the role Assistant or named in assistants), and the brain reads each message. unit message (one note per message), window (window consecutive messages of one session per note) or session (a whole session per note); windows and sessions never cross a gap of hours in the chat. The server's default unit applies when unit is not given. Sending the same file again with the same unit, window and overlap adds nothing; with another grouping it is a second import, whose notes are added beside the first. A forgotten note is not brought back. At most 500 messages per call: while the result has next_line, call again with from_line = next_line. If the file's date order is unclear the result carries a question: call again with date_order.",
         schema: || json!({"type":"object","properties":{"text":{"type":"string","description":"The export's text (up to 200,000 characters: send a longer chat in pieces cut between messages)","maxLength":200000},"me":s("Your own name as it appears in the export, so your messages are yours",80),"assistants":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":80},"description":"Senders in the export that are AI assistants, as written there (a sender called Assistant already is one)"},"date_order":{"type":"string","enum":["day_first","month_first"],"description":"Only when asked"},"from_line":{"type":"integer","minimum":0,"description":"Where to go on (next_line of the last call)"},"unit":{"type":"string","enum":["message","window","session"],"description":"What one note holds (default: the server's setting, message)"},"window":{"type":"integer","minimum":1,"maximum":50,"description":"Messages per note for unit window"},"overlap":{"type":"integer","minimum":0,"maximum":49,"description":"Messages a window shares with the previous one (default 0)"}},"required":["text"]}) },
@@ -543,11 +553,12 @@ const TOOLS: [Tool; 15] = [
     Tool { name: "memory_remember", scope: WRITE, read_only: false, destructive: false,
         description: "Store one note (a durable fact, decision or preference) in the person's memory. Returns its key. `at` dates the note (an ISO date or time; default now). `subject` says whose note it is (default: the person's own). To store many at once, send `notes` (up to 100, each with text and optionally kind and at): they are embedded together in one request.",
         schema: || json!({"type":"object","properties":{"text":s("The note",MAX_NOTE),"kind":s("Optional label such as preference or decision",32),"subject":subject_prop("Whose note it is: lowercase letters, digits, '.', '-' or '_', at most 64 characters (default: your own, 'me'). On `notes` it is the default for every note"),"at":s("When the note is from: an ISO date or time, like 2026-03-14 or 2026-03-14T09:30:00Z (default now)",40),
+            "author":s(AUTHOR_ARG,200),"label":s(LABEL_ARG,64),"origin":s(ORIGIN_ARG,200),
             "facts":facts_schema(),"take_lens":lens_schema(),
-            "notes":{"type":"array","maxItems":100,"description":"Many notes at once, instead of text","items":{"type":"object","properties":{"text":s("The note",MAX_NOTE),"kind":s("Optional label",32),"subject":subject_prop("Whose note it is (default: the call's subject)"),"at":s("An ISO date or time",40),"facts":facts_schema(),"take_lens":lens_schema()},"required":["text"]}}}}) },
+            "notes":{"type":"array","maxItems":100,"description":"Many notes at once, instead of text","items":{"type":"object","properties":{"text":s("The note",MAX_NOTE),"kind":s("Optional label",32),"subject":subject_prop("Whose note it is (default: the call's subject)"),"at":s("An ISO date or time",40),"author":s(AUTHOR_ARG,200),"label":s(LABEL_ARG,64),"origin":s(ORIGIN_ARG,200),"facts":facts_schema(),"take_lens":lens_schema()},"required":["text"]}}}}) },
     Tool { name: "memory_update", scope: WRITE, read_only: false, destructive: false,
-        description: "Replace a note's text. The old version is kept as history. Returns the new key.",
-        schema: || json!({"type":"object","properties":{"key":s("The note's key",256),"text":s("The new text",MAX_NOTE)},"required":["key","text"]}) },
+        description: "Replace a note's text. The old version is kept as history. Returns the new key. With `label` and no `text`, only the note's label is changed (on every version) and the key stays.",
+        schema: || json!({"type":"object","properties":{"key":s("The note's key",256),"text":s("The new text",MAX_NOTE),"label":s(LABEL_ARG,64)},"required":["key"]}) },
     Tool { name: "memory_forget", scope: WRITE, read_only: false, destructive: true,
         description: "Forget a note and every older version of it. The text is destroyed, with what was copied or derived from it (quotes, facts, pages); only the key remains as a tombstone. Another note that says the same thing is not touched.",
         schema: || json!({"type":"object","properties":{"key":s("The note's key",256)},"required":["key"]}) },
@@ -565,6 +576,47 @@ fn allowed(t: &Tool, sc: Scopes) -> bool {
         WRITE => sc.write,
         _ => sc.admin,
     }
+}
+
+/// Writes a note with its marks, both or neither.
+fn write_marked(db: &mut dyn Db, cfg: &Config, note: Note, vector: Option<(&str, &[f32])>, marks: &Marks) -> Result<store::Written, MemoryError> {
+    if marks.is_empty() {
+        return store::write(db, cfg, note, vector);
+    }
+    let mut written = None;
+    db.transaction(&mut |db| {
+        let w = store::write(db, cfg, note, vector)?;
+        if w.new { store::set_marks(db, note.key, marks)? }
+        written = Some(w);
+        Ok(())
+    })?;
+    written.ok_or_else(|| MemoryError("The note was not written".into()))
+}
+/// [`store::supersede`], the new version keeping the marks; with `relabelled`, the earlier ones take its label.
+#[allow(clippy::too_many_arguments)]
+fn replace_marked(db: &mut dyn Db, cfg: &Config, old: &str, note: Note, vector: Option<(&str, &[f32])>, now: i64, marks: &Marks, relabelled: bool) -> Result<(), MemoryError> {
+    if marks.is_empty() {
+        return store::supersede(db, cfg, old, note, vector, now).map(|_| ());
+    }
+    db.transaction(&mut |db| {
+        store::supersede(db, cfg, old, note, vector, now)?;
+        store::set_marks(db, note.key, marks)?;
+        if relabelled { relabel(db, note.key, marks.label.as_deref())? }
+        Ok(())
+    })
+}
+/// Every key of the note `key` is a version of.
+fn versions(db: &mut dyn Db, key: &str) -> Result<Vec<String>, MemoryError> {
+    let base = base_key(key).to_string();
+    // Read by key range (indexed), at most 200 versions.
+    let rows = db.query("SELECT key FROM smriti_mem_item WHERE key >= ?1 AND key < ?1 || char(127) LIMIT 400", &[Sql::Text(base.clone())])?;
+    Ok(rows.iter().filter_map(|r| r[0].text()).filter(|k| base_key(k) == base).map(String::from).collect())
+}
+fn relabel(db: &mut dyn Db, key: &str, label: Option<&str>) -> Result<(), MemoryError> {
+    for k in versions(db, key)? {
+        db.exec("UPDATE smriti_mem_item SET label = ? WHERE key = ?", &[label.map_or(Sql::Null, Into::into), k.as_str().into()])?;
+    }
+    Ok(())
 }
 
 /// The tool list a caller with `scopes` sees.
@@ -715,7 +767,7 @@ fn one(db: &mut dyn Db, env: &dyn Env, access: &mut Drive<'_, '_>, seq: usize, m
                 run(db, env, name, args, models, after, &mut Gate::new(None))
             } else {
                 gated(db, env, access, seq, tool, args, models, after)
-            }.map(|mut v| { if name == "memory_search" { assemble(&mut v) } v }).map_err(|e| e.to_string());
+            }.map(|mut v| { if name == "memory_search" { assemble(&mut v, &env.label_order()) } v }).map_err(|e| e.to_string());
             json!({"jsonrpc":"2.0","id":id,"result":tool_result(r)})
         }
         other => rpc_error(id, -32601, &format!("Method not found: {other}")),
@@ -725,6 +777,12 @@ fn one(db: &mut dyn Db, env: &dyn Env, access: &mut Drive<'_, '_>, seq: usize, m
 /// The tools whose results carry no subject, and the ones that rewrite or destroy everything: not for a limited connection.
 fn scope_forbidden(name: &str) -> bool {
     matches!(name, "memory_pages" | "memory_people" | "memory_facts" | "memory_import_chat" | "memory_resolve" | "memory_person" | "memory_hint" | "memory_erase")
+}
+/// Whether `scope` rules the tool out. Facts, pages and people can be filtered by the notes they rest on; that is done for a
+/// scope with `any_of` rules, and a scope of only subjects, kinds or times refuses them as before.
+fn ruled_out(name: &str, scope: Option<&Scope>) -> bool {
+    let filtered = matches!(name, "memory_pages" | "memory_people" | "memory_facts");
+    scope.is_some_and(|s| scope_forbidden(name) && !(filtered && !s.any_of.is_empty()))
 }
 fn forbidden(name: &str) -> MemoryError {
     MemoryError(format!("{name} is not available to a connection limited to some subjects or kinds"))
@@ -736,7 +794,7 @@ fn forbidden(name: &str) -> MemoryError {
 fn gated(db: &mut dyn Db, env: &dyn Env, access: &mut Drive<'_, '_>, seq: usize, tool: &Tool, args: &Value, models: &mut Models, after: &mut After) -> Result<Value, MemoryError> {
     let name = tool.name;
     let scope0 = access.scope.clone();
-    if scope0.is_some() && scope_forbidden(name) {
+    if ruled_out(name, scope0.as_ref()) {
         return Err(forbidden(name));
     }
     let covered = access.chain.covers(name);
@@ -763,12 +821,12 @@ fn gated(db: &mut dyn Db, env: &dyn Env, access: &mut Drive<'_, '_>, seq: usize,
         (Some(a), None) | (None, Some(a)) => Some(a.clone()),
         (None, None) => None,
     }
-    .filter(|s| s.subjects.is_some() || s.kinds.is_some());
+    .filter(|s| !s.is_open());
     let bad = if op.targets != targets || resolve(db, name, &op.args, scope0.as_ref()).as_ref() != Some(&targets) {
         Some("a hook changed what the call is about".to_string())
     } else if op.args["scope"] != args["scope"] {
         Some("a hook changed the scope the call asked for".to_string())
-    } else if scope.is_some() && scope_forbidden(name) {
+    } else if ruled_out(name, scope.as_ref()) {
         Some(forbidden(name).0)
     } else {
         None
@@ -902,25 +960,26 @@ fn resolve(db: &mut dyn Db, name: &str, args: &Value, scope: Option<&Scope>) -> 
         "memory_item" => {
             let key = valid_key(text_arg(args, "key", 256).ok()?).ok()?;
             let sc = narrowed(args)?;
-            let i = store::get(db, key).ok()?.filter(|i| sc.as_ref().is_none_or(|s| s.allows(&i.subject, &i.kind)))?;
+            let i = store::get(db, key).ok()?.filter(|i| sc.as_ref().is_none_or(|s| s.allows_note(i)))?;
             Some(vec![own(&i.kind, shown(&i.subject), &i.key)])
         }
         "memory_update" | "memory_forget" => {
             let key = valid_key(text_arg(args, "key", 256).ok()?).ok()?;
-            if name == "memory_update" { text_arg(args, "text", MAX_NOTE).ok()?; }
-            let i = store::get(db, key).ok()?.filter(|i| scope.is_none_or(|s| s.allows(&i.subject, &i.kind)))?;
+            if name == "memory_update" && (mark_arg(args, "label", 64).ok()?.is_none() || !args["text"].is_null()) { text_arg(args, "text", MAX_NOTE).ok()?; }
+            let i = store::get(db, key).ok()?.filter(|i| scope.is_none_or(|s| s.allows_note(i)))?;
             Some(vec![own(&i.kind, shown(&i.subject), &i.key)])
         }
         "memory_remember" => {
             let now = 0;
             let default_subject = subject_arg(&args["subject"]).ok()?.unwrap_or(OWN_SUBJECT);
+            let call = marks_arg(args, &Marks::default()).ok()?;
             let items: Vec<Item> = match args["notes"].as_array() {
-                Some(list) if !list.is_empty() && list.len() <= 100 => list.iter().map(|v| item(v, now, default_subject)).collect::<Result<_, _>>().ok()?,
+                Some(list) if !list.is_empty() && list.len() <= 100 => list.iter().map(|v| item(v, now, default_subject, &call)).collect::<Result<_, _>>().ok()?,
                 Some(_) => return None,
-                None => vec![item(args, now, default_subject).ok()?],
+                None => vec![item(args, now, default_subject, &call).ok()?],
             };
             if let Some(sc) = scope
-                && items.iter().any(|it| !sc.allows(it.subject, it.kind))
+                && items.iter().any(|it| !sc.allows_marked("", it.subject, it.kind, &it.marks))
             {
                 return None;
             }
@@ -942,6 +1001,27 @@ fn lens_schema() -> Value {
     json!({"type":"array","maxItems":brain::hints::MAX_LENSES,"items":{"type":"string","maxLength":brain::hints::MAX_LENS},"description":"Categories of opinion or judgement the brain should also look for, such as skill learning"})
 }
 const MAX_FACTS: usize = 20;
+const AUTHOR_ARG: &str = "Who wrote the note, as the host application knows it (for the host to set, not a model)";
+const LABEL_ARG: &str = "The host application's class for the note, such as private (for the host to set, not a model)";
+const ORIGIN_ARG: &str = "Where the note's content came from, such as the issuer of a document (for the host to set)";
+
+/// A mark of a call: a non-empty text within `max` bytes, or none.
+fn mark_arg(v: &Value, name: &str, max: usize) -> Result<Option<String>, MemoryError> {
+    match &v[name] {
+        Value::Null => Ok(None),
+        Value::String(t) if t.is_empty() => Ok(None),
+        Value::String(t) if t.len() <= max => Ok(Some(t.clone())),
+        _ => Err(MemoryError(format!("{name} is a text of at most {max} bytes"))),
+    }
+}
+/// A note's marks, each falling back to the call's.
+fn marks_arg(v: &Value, call: &Marks) -> Result<Marks, MemoryError> {
+    Ok(Marks {
+        author: mark_arg(v, "author", 200)?.or_else(|| call.author.clone()),
+        label: mark_arg(v, "label", 64)?.or_else(|| call.label.clone()),
+        origin: mark_arg(v, "origin", 200)?.or_else(|| call.origin.clone()),
+    })
+}
 
 /// A list of take lenses from a call's arguments.
 fn lens_arg(v: &Value) -> Result<Vec<String>, MemoryError> {
@@ -970,13 +1050,13 @@ fn carried<'a>(v: &'a Value, subject: &str) -> Result<(Vec<&'a Value>, Vec<Strin
 }
 
 /// One note of a `memory_remember` call, read from its arguments.
-struct Item<'a> { text: &'a str, kind: &'a str, subject: &'a str, at: i64 }
-fn item<'a>(v: &'a Value, now: i64, default_subject: &'a str) -> Result<Item<'a>, MemoryError> {
+struct Item<'a> { text: &'a str, kind: &'a str, subject: &'a str, at: i64, marks: Marks }
+fn item<'a>(v: &'a Value, now: i64, default_subject: &'a str, call: &Marks) -> Result<Item<'a>, MemoryError> {
     let text = text_arg(v, "text", MAX_NOTE)?;
     let kind = match v["kind"].as_str() { Some(k) if !k.is_empty() => k, _ => KIND };
     let subject = subject_arg(&v["subject"])?.unwrap_or(default_subject);
     let at = match v["at"].as_str().filter(|a| !a.trim().is_empty()) { Some(a) => parse_at(a)?, None => now };
-    Ok(Item { text, kind, subject, at })
+    Ok(Item { text, kind, subject, at, marks: marks_arg(v, call)? })
 }
 
 fn text_arg<'a>(args: &'a Value, name: &str, max: usize) -> Result<&'a str, MemoryError> {
@@ -1138,7 +1218,12 @@ fn search(db: &mut dyn Db, env: &dyn Env, args: &Value, models: &mut Models, aft
     let first: Vec<(&str, &str)> = ranked.iter().map(|h| (h.key.as_str(), h.body.as_str())).collect();
     if let Some(lines) = facts::lines(db, models, source, q, &first, scope.as_ref())? {
         let chars: usize = lines.iter().map(|l| l.text.chars().count()).sum();
-        let hits: Vec<Value> = lines.iter().map(|l| json!({"key":l.key,"text":l.text,"truncated":false,"kind":l.kind,"subject":shown(&l.subject),"at_ms":l.at_ms,"score":l.score,"fact":l.fact})).collect();
+        let mut hits: Vec<Value> = Vec::with_capacity(lines.len());
+        for l in &lines {
+            let mut hit = json!({"key":l.key,"text":l.text,"truncated":false,"kind":l.kind,"subject":shown(&l.subject),"at_ms":l.at_ms,"score":l.score,"fact":l.fact});
+            if let Some(i) = store::get(db, &l.key)? { marks::put(&mut hit, &i.marks) }
+            hits.push(hit);
+        }
         let mut out = json!({"count":hits.len(),"vector":format!("{:?}", found.vector).to_lowercase(),"hits":hits,"read":source.name()});
         if let Some(a) = applied { out["applied"] = a }
         eprintln!("smriti: read search read={} hits={} chars={chars}", source.name(), hits_len(&out));
@@ -1157,6 +1242,7 @@ fn search(db: &mut dyn Db, env: &dyn Env, args: &Value, models: &mut Models, aft
         sent_chars += text.chars().count();
         let mut hit = json!({"key":h.key,"text":text,"truncated":truncated,"kind":h.kind,"subject":subject,"at_ms":h.valid_from_ms,"score":h.score});
         if snippet { hit["snippet"] = true.into(); hit["day"] = answer::day(h.valid_from_ms).into() }
+        marks::put(&mut hit, &h.marks);
         hit
     }).collect();
     if rounds > 0 {
@@ -1184,7 +1270,9 @@ fn search(db: &mut dyn Db, env: &dyn Env, args: &Value, models: &mut Models, aft
                         if spent + text.chars().count() > models.read.context_budget { continue }
                         spent += text.chars().count();
                         sent_chars += text.chars().count();
-                        json!({"key":l.key,"text":text,"truncated":truncated,"kind":l.kind,"subject":shown(&l.subject),"at_ms":l.at_ms})
+                        let mut near = json!({"key":l.key,"text":text,"truncated":truncated,"kind":l.kind,"subject":shown(&l.subject),"at_ms":l.at_ms});
+                        if let Some(i) = store::get(db, &l.key)? { marks::put(&mut near, &i.marks) }
+                        near
                     }
                 };
                 e["_block"] = n.into();
@@ -1212,7 +1300,7 @@ pub(crate) fn cap_neighbour(body: &str, max: usize) -> (String, bool) {
 /// Joins the lines of each block into one hit, in the order of the blocks: the hit is the best matching note's (its key, score
 /// and subject), its text the block's messages with each date written once, and `context` names the other notes in it. A block
 /// whose matching notes the hooks all removed goes with them.
-fn assemble(v: &mut Value) {
+fn assemble(v: &mut Value, order: &[String]) {
     let Some(list) = v["hits"].as_array() else { return };
     if !list.iter().any(|h| h.get("_block").is_some()) { return }
     let mut out: Vec<Value> = Vec::new();
@@ -1236,6 +1324,8 @@ fn assemble(v: &mut Value) {
             hit["truncated"] = truncated.into();
             hit["at_ms"] = block[0]["at_ms"].clone();
             hit["context"] = others.into();
+            // A block of several notes carries what is derived from all of them.
+            marks::combine(&mut hit, &block, order);
         }
         if let Some(o) = hit.as_object_mut() { o.remove("_block"); o.remove("_rank"); }
         out.push(hit);
@@ -1249,9 +1339,15 @@ fn run(db: &mut dyn Db, env: &dyn Env, name: &str, args: &Value, models: &mut Mo
     let now = env.now_ms();
     // Tools whose results carry no subject (the brain's pages, facts and people), and the ones that rewrite or destroy everything,
     // cannot be limited to a scope: a connection with a scope does not get them.
-    if scope_forbidden(name) && gate.scope.is_some() {
+    if ruled_out(name, gate.scope.as_ref()) {
         return Err(forbidden(name));
     }
+    // What the facts, pages and people tools may draw on: the call's scope narrowed by its `scope` argument.
+    let derived_scope = if matches!(name, "memory_pages" | "memory_people" | "memory_facts") {
+        let scope = gate.effective(args)?.filter(|s| !s.is_open());
+        if ruled_out(name, scope.as_ref()) { return Err(forbidden(name)) }
+        scope
+    } else { None };
     match name {
         "memory_search" => search(db, env, args, models, after, gate, &cfg),
         "memory_answer" => {
@@ -1295,24 +1391,67 @@ fn run(db: &mut dyn Db, env: &dyn Env, name: &str, args: &Value, models: &mut Mo
         }
         "memory_pages" => {
             let slug = args["slug"].as_str().map(str::trim).filter(|v| !v.is_empty());
+            // A page counts and sums up notes across the store, so it is shown only to a scope that hides none of them.
+            let hidden = match &derived_scope { Some(sc) => marks::hides_any(db, sc)?, None => false };
             if let Some(slug) = slug {
-                let p = brain::page::get(db, slug)?.ok_or_else(|| MemoryError("No page with that slug".into()))?;
+                let p = brain::page::get(db, slug)?.filter(|_| !hidden).ok_or_else(|| MemoryError("No page with that slug".into()))?;
                 Ok(json!({"slug":p.slug,"kind":p.kind,"title":p.title,"text":p.compiled,"status":p.status,"built_ms":p.built_ms}))
             } else {
-                let list = brain::page::list(db, None, Some(own::ME), 100)?;
+                let list = if hidden { Vec::new() } else { brain::page::list(db, None, Some(own::ME), 100)? };
                 let working = brain::enrich::get(db)?.is_some_and(|j| j.state == "queued");
                 Ok(json!({"count":list.len(),"working":working,"pages":list.iter().map(|p| json!({"slug":p.slug,"kind":p.kind,"title":p.title})).collect::<Vec<_>>()}))
             }
         }
         "memory_facts" => {
             let limit = args["limit"].as_i64().unwrap_or(50).clamp(1, 200);
-            let facts = db.query("SELECT claim, kind, entity, source, span, status, confidence, valid_from_ms, valid_until_ms FROM smr_fact ORDER BY id LIMIT ?", &[limit.into()])?;
-            let clashes = db.query("SELECT id, a, b, entity, severity, kind, status, (SELECT claim FROM smr_fact WHERE 'fact:' || id = smr_contradiction.a), (SELECT claim FROM smr_fact WHERE 'fact:' || id = smr_contradiction.b) FROM smr_contradiction ORDER BY id LIMIT ?", &[limit.into()])?;
-            let takes = db.query("SELECT claim, holder, lens, source FROM smr_take ORDER BY id LIMIT ?", &[limit.into()])?;
+            // The scope is part of each query, before the limit: a row resting on a hidden note is not read.
+            let seen = |column: &str| derived_scope.as_ref().map_or_else(|| ("1".to_string(), Vec::new()), |s| store::visible_sql(column, s));
+            let read = |db: &mut dyn Db, sql: &str, conds: Vec<(String, Vec<Sql>)>| {
+                let mut params: Vec<Sql> = conds.into_iter().flat_map(|c| c.1).collect();
+                params.push(limit.into());
+                db.query(sql, &params)
+            };
+            let (fv, tv) = (seen("smr_fact.source"), seen("smr_take.source"));
+            // The day a fact stopped being so is told only with the message that ended it.
+            let ender = seen("smr_fact.ended_by");
+            let mut fp = ender.1.clone();
+            fp.extend(fv.1.clone());
+            let facts = read(db, &format!("SELECT claim, kind, entity, source, span, status, confidence, valid_from_ms, CASE WHEN ended_by = '' OR {} THEN valid_until_ms END FROM smr_fact WHERE {} ORDER BY id LIMIT ?", ender.0, fv.0), vec![(String::new(), fp)])?;
+            let sides = ["a", "b"].map(|side| {
+                let (cond, params) = seen("f.source");
+                (format!("EXISTS (SELECT 1 FROM smr_fact f WHERE 'fact:' || f.id = smr_contradiction.{side} AND {cond})"), params)
+            });
+            let clash_where = if derived_scope.is_some() { format!("{} AND {}", sides[0].0, sides[1].0) } else { "1".to_string() };
+            let clash_params = if derived_scope.is_some() { sides.to_vec() } else { Vec::new() };
+            let clashes = read(db, &format!("SELECT id, a, b, entity, severity, kind, status, (SELECT claim FROM smr_fact WHERE 'fact:' || id = smr_contradiction.a), (SELECT claim FROM smr_fact WHERE 'fact:' || id = smr_contradiction.b) FROM smr_contradiction WHERE {clash_where} ORDER BY id LIMIT ?"), clash_params)?;
+            let takes = read(db, &format!("SELECT claim, holder, lens, source FROM smr_take WHERE {} ORDER BY id LIMIT ?", tv.0), vec![tv.clone()])?;
             let t = |r: &[Sql], i: usize| r.get(i).and_then(Sql::text).unwrap_or("").to_string();
-            Ok(json!({"takes":takes.iter().map(|r| json!({"claim":t(r,0),"holder":t(r,1),"lens":t(r,2),"source":t(r,3)})).collect::<Vec<_>>(),"count":facts.len(),
-                "facts":facts.iter().map(|r| json!({"claim":t(r,0),"kind":t(r,1),"about":t(r,2),"source":t(r,3),"quote":t(r,4),"status":t(r,5),"confidence":r.get(6).and_then(Sql::int).unwrap_or(0),"from_ms":r.get(7).and_then(Sql::int),"until_ms":r.get(8).and_then(Sql::int)})).collect::<Vec<_>>(),
-                "contradictions":clashes.iter().map(|r| json!({"id":r.first().and_then(Sql::int).unwrap_or(0),"a":t(r,7),"b":t(r,8),"about":t(r,3),"severity":t(r,4),"kind":t(r,5),"status":t(r,6)})).collect::<Vec<_>>()}))
+            let order = env.label_order();
+            let mut out_takes = Vec::new();
+            for r in &takes {
+                let mut v = json!({"claim":t(r,0),"holder":t(r,1),"lens":t(r,2),"source":t(r,3)});
+                marks::add(db, &mut v, &[t(r,3)], &order)?;
+                out_takes.push(v);
+            }
+            let mut out_facts = Vec::new();
+            for r in &facts {
+                let mut v = json!({"claim":t(r,0),"kind":t(r,1),"about":t(r,2),"source":t(r,3),"quote":t(r,4),"status":t(r,5),"confidence":r.get(6).and_then(Sql::int).unwrap_or(0),"from_ms":r.get(7).and_then(Sql::int),"until_ms":r.get(8).and_then(Sql::int)});
+                marks::add(db, &mut v, &[t(r,3)], &order)?;
+                out_facts.push(v);
+            }
+            let mut out_clashes = Vec::new();
+            for r in &clashes {
+                let mut v = json!({"id":r.first().and_then(Sql::int).unwrap_or(0),"a":t(r,7),"b":t(r,8),"about":t(r,3),"severity":t(r,4),"kind":t(r,5),"status":t(r,6)});
+                let mut sources = Vec::new();
+                for side in [1, 2] {
+                    if let Some(id) = t(r, side).strip_prefix("fact:").and_then(|n| n.parse::<i64>().ok()) {
+                        sources.extend(db.query("SELECT source FROM smr_fact WHERE id = ?", &[id.into()])?.first().map(|r| t(r, 0)));
+                    }
+                }
+                marks::add(db, &mut v, &sources, &order)?;
+                out_clashes.push(v);
+            }
+            Ok(json!({"takes":out_takes,"count":out_facts.len(),"facts":out_facts,"contradictions":out_clashes}))
         }
         "memory_hint" => {
             let kind = text_arg(args, "kind", 32)?;
@@ -1372,7 +1511,16 @@ fn run(db: &mut dyn Db, env: &dyn Env, name: &str, args: &Value, models: &mut Mo
             Ok(out)
         }
         "memory_people" => {
-            let ppl = own::people_all(db)?;
+            let mut ppl = own::people_all(db)?;
+            if let Some(sc) = &derived_scope
+                && marks::hides_any(db, sc)?
+            {
+                let mut shown = Vec::new();
+                for p in ppl {
+                    if marks::person_visible(db, &p.0, sc)? { shown.push(p) }
+                }
+                ppl = shown;
+            }
             Ok(json!({"count":ppl.len(),"people":ppl.iter().map(|(id, name, src)| json!({"id":id,"name":name,"status":if src == "proposed" { "to_confirm" } else { "confirmed" }})).collect::<Vec<_>>()}))
         }
         "memory_person" => {
@@ -1396,11 +1544,13 @@ fn run(db: &mut dyn Db, env: &dyn Env, name: &str, args: &Value, models: &mut Mo
         "memory_item" => {
             let key = valid_key(text_arg(args, "key", 256)?)?;
             let scope = gate.effective(args)?;
-            let i = store::get(db, key)?.filter(|i| scope.as_ref().is_none_or(|s| s.allows(&i.subject, &i.kind)));
+            let i = store::get(db, key)?.filter(|i| scope.as_ref().is_none_or(|s| s.allows_note(i)));
             let Some(i) = i else { return Err(MemoryError("No note with that key".into())) };
             let (text, truncated) = cap(&i.body);
-            Ok(json!({"key":i.key,"text":text,"truncated":truncated,"kind":i.kind,"subject":shown(&i.subject),"state":state(i.state),"at_ms":i.valid_from_ms,
-                "replaced_at_ms":i.valid_to_ms,"replaced_by":i.superseded_by}))
+            let mut out = json!({"key":i.key,"text":text,"truncated":truncated,"kind":i.kind,"subject":shown(&i.subject),"state":state(i.state),"at_ms":i.valid_from_ms,
+                "replaced_at_ms":i.valid_to_ms,"replaced_by":i.superseded_by});
+            marks::put(&mut out, &i.marks);
+            Ok(out)
         }
         "memory_export" => {
             let after_id = args["after"].as_i64().unwrap_or(0).max(0);
@@ -1410,12 +1560,15 @@ fn run(db: &mut dyn Db, env: &dyn Env, name: &str, args: &Value, models: &mut Mo
             let (clause, mut params) = scope.as_ref().map_or_else(Default::default, Scope::clause);
             params.insert(0, Sql::Int(after_id));
             params.push(Sql::Int(limit as i64));
-            let rows = db.query(&format!("SELECT i.id, i.key, i.kind, i.body, i.valid_from_ms, i.valid_to_ms, i.state, i.superseded_by, i.subject FROM smriti_mem_item i WHERE i.id > ? AND i.state != 2{clause} ORDER BY i.id LIMIT ?"), &params)?;
+            let rows = db.query(&format!("SELECT i.id, i.key, i.kind, i.body, i.valid_from_ms, i.valid_to_ms, i.state, i.superseded_by, i.subject, i.author, i.label, i.origin FROM smriti_mem_item i WHERE i.id > ? AND i.state != 2{clause} ORDER BY i.id LIMIT ?"), &params)?;
             let mut next = None;
             let notes: Vec<Value> = rows.iter().map(|r| {
                 next = r[0].int();
-                json!({"key":r[1].text(),"kind":r[2].text(),"subject":shown(r[8].text().unwrap_or("")),"text":r[3].text(),"at_ms":r[4].int(),"replaced_at_ms":r[5].int(),
-                    "state":if r[6].int() == Some(1) {"replaced"} else {"live"},"replaced_by":r[7].text()})
+                let mut v = json!({"key":r[1].text(),"kind":r[2].text(),"subject":shown(r[8].text().unwrap_or("")),"text":r[3].text(),"at_ms":r[4].int(),"replaced_at_ms":r[5].int(),
+                    "state":if r[6].int() == Some(1) {"replaced"} else {"live"},"replaced_by":r[7].text()});
+                let mark = |i: usize| r[i].text().map(str::to_string);
+                marks::put(&mut v, &Marks { author: mark(9), label: mark(10), origin: mark(11) });
+                v
             }).collect();
             let more = notes.len() == limit;
             Ok(json!({"count":notes.len(),"notes":notes,"next":if more { next } else { None }}))
@@ -1425,13 +1578,14 @@ fn run(db: &mut dyn Db, env: &dyn Env, name: &str, args: &Value, models: &mut Mo
             // `subject` names whose note it is (default: the person's own, "me"); on `notes` it is the default for every note.
             let default_subject = subject_arg(&args["subject"])?.unwrap_or(OWN_SUBJECT);
             let many = args["notes"].as_array();
+            let call = marks_arg(args, &Marks::default())?;
             let items: Vec<Item> = match many {
-                Some(list) if !list.is_empty() && list.len() <= 100 => list.iter().map(|v| item(v, now, default_subject)).collect::<Result<_, _>>()?,
+                Some(list) if !list.is_empty() && list.len() <= 100 => list.iter().map(|v| item(v, now, default_subject, &call)).collect::<Result<_, _>>()?,
                 Some(_) => return Err(MemoryError("notes holds 1 to 100 notes".into())),
-                None => vec![item(args, now, default_subject)?],
+                None => vec![item(args, now, default_subject, &call)?],
             };
             if let Some(sc) = &gate.scope
-                && let Some(it) = items.iter().find(|it| !sc.allows(it.subject, it.kind)) {
+                && let Some(it) = items.iter().find(|it| !sc.allows_marked("", it.subject, it.kind, &it.marks)) {
                     return Err(MemoryError(format!("Not allowed: this connection may not write a note of kind {} for {}", it.kind, it.subject)));
                 }
             let given: Vec<&Value> = match many { Some(list) => list.iter().collect(), None => vec![args] };
@@ -1452,9 +1606,10 @@ fn run(db: &mut dyn Db, env: &dyn Env, name: &str, args: &Value, models: &mut Mo
             for ((it, emb), (facts, lenses)) in items.iter().zip(&vectors).zip(&carried) {
                 let key = format!("n/{now:x}-{}", hex(env, 6));
                 let note = Note { key: &key, subject: it.subject, section: SECTION, kind: it.kind, body: it.text, at_ms: it.at };
-                let w = match store::write(db, &cfg, note, emb.as_ref().map(|(m, v)| (m.as_str(), v.as_slice()))) {
+                let vector = emb.as_ref().map(|(m, v)| (m.as_str(), v.as_slice()));
+                let w = match write_marked(db, &cfg, note, vector, &it.marks) {
                     // Vectors of another model are stored: keep the note keyword-only until the re-embed job runs.
-                    Err(e) if emb.is_some() && is_model_mismatch(&e) => { after.backfill = true; store::write(db, &cfg, note, None)? }
+                    Err(e) if emb.is_some() && is_model_mismatch(&e) => { after.backfill = true; write_marked(db, &cfg, note, None, &it.marks)? }
                     other => other?,
                 };
                 after.wrote = true;
@@ -1483,19 +1638,29 @@ fn run(db: &mut dyn Db, env: &dyn Env, name: &str, args: &Value, models: &mut Mo
         }
         "memory_update" => {
             let key = valid_key(text_arg(args, "key", 256)?)?;
-            let text = text_arg(args, "text", MAX_NOTE)?;
-            let old = store::get(db, key)?.filter(|i| gate.scope.as_ref().is_none_or(|s| s.allows(&i.subject, &i.kind))).ok_or_else(|| MemoryError("No note with that key".into()))?;
+            let label = mark_arg(args, "label", 64)?;
+            let text = match (&label, args["text"].is_null()) {
+                (Some(_), true) => None,
+                _ => Some(text_arg(args, "text", MAX_NOTE)?),
+            };
+            let old = store::get(db, key)?.filter(|i| gate.scope.as_ref().is_none_or(|s| s.allows_note(i))).ok_or_else(|| MemoryError("No note with that key".into()))?;
             if old.state != State::Live {
                 return Err(MemoryError("Only a live note can be updated (it was replaced or forgotten)".into()));
             }
+            let marked = Marks { label: label.clone().or_else(|| old.marks.label.clone()), ..old.marks.clone() };
+            // A label is the note's, not one version's: its history takes it too.
+            let Some(text) = text else {
+                db.transaction(&mut |db| relabel(db, key, marked.label.as_deref()))?;
+                return Ok(json!({"key":key,"label":marked.label}));
+            };
             let new_key = format!("{}:v{}", base_key(key), version_of(key) + 1);
             let note = Note { key: &new_key, subject: &old.subject, section: SECTION, kind: &old.kind, body: text, at_ms: now };
             let asked = models.embed.is_some();
             let emb = embed_doc(models, text);
             let v = emb.as_ref().map(|(m, v)| (m.as_str(), v.as_slice()));
-            match store::supersede(db, &cfg, key, note, v, now) {
-                Err(e) if emb.is_some() && is_model_mismatch(&e) => { after.backfill = true; store::supersede(db, &cfg, key, note, None, now)?; }
-                other => { other?; }
+            match replace_marked(db, &cfg, key, note, v, now, &marked, label.is_some()) {
+                Err(e) if emb.is_some() && is_model_mismatch(&e) => { after.backfill = true; replace_marked(db, &cfg, key, note, None, now, &marked, label.is_some())?; }
+                other => other?,
             };
             after.wrote = true;
             after.backfill |= asked && emb.is_none();
@@ -1506,15 +1671,12 @@ fn run(db: &mut dyn Db, env: &dyn Env, name: &str, args: &Value, models: &mut Mo
         }
         "memory_forget" => {
             let key = valid_key(text_arg(args, "key", 256)?)?;
-            let base = base_key(key).to_string();
-            match store::get(db, key)?.filter(|i| gate.scope.as_ref().is_none_or(|s| s.allows(&i.subject, &i.kind))) {
+            match store::get(db, key)?.filter(|i| gate.scope.as_ref().is_none_or(|s| s.allows_note(i))) {
                 Some(_) => {}
                 None if gate.active() => return Err(MemoryError("No note with that key".into())),
                 None => {}
             }
-            // Every version of the note shares the chain base; read by key range (indexed), at most 200 versions.
-            let rows = db.query("SELECT key FROM smriti_mem_item WHERE key >= ?1 AND key < ?1 || char(127) LIMIT 400", &[Sql::Text(base.clone())])?;
-            let chain: Vec<String> = rows.iter().filter_map(|r| r[0].text()).filter(|k| base_key(k) == base).map(String::from).collect();
+            let chain = versions(db, key)?;
             if chain.is_empty() { return Err(MemoryError("No note with that key".into())) }
             let (mut n, mut derived) = (0, false);
             let mut named_notes: Vec<NoteRef> = Vec::new();

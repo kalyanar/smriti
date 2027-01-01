@@ -155,7 +155,7 @@ function textToEmbed(body) {
     return texts.length && texts.every((t) => t.trim()) ? { texts, query: false, answer: false } : null;
   }
   const t = name === "memory_search" ? a?.query : name === "memory_answer" ? a?.question : name === "memory_remember" || name === "memory_update" ? a?.text : null;
-  return typeof t === "string" && t.trim() ? { text: name === "memory_answer" || name === "memory_search" ? withoutToday(t.slice(0, 8000)) : t.slice(0, 8000), question: t.slice(0, 8000), query: name === "memory_search" || name === "memory_answer", answer: name === "memory_answer" } : null;
+  return typeof t === "string" && t.trim() ? { scope: a?.scope, text: name === "memory_answer" || name === "memory_search" ? withoutToday(t.slice(0, 8000)) : t.slice(0, 8000), question: t.slice(0, 8000), query: name === "memory_search" || name === "memory_answer", answer: name === "memory_answer" } : null;
 }
 
 /// The settings of a chat role. "chat" is SMRITI_CHAT_*. "brain" is SMRITI_BRAIN_URL / _MODEL / _KEY (the model that reads notes into
@@ -306,28 +306,31 @@ export class SmritiStore extends DurableObject {
     const embed = want ? (want.texts ? await embedMany(this.env, want.texts, this.#at()) : await embedText(this.env, want.text, want.query, this.#at())) : null;
     let embedMs = performance.now() - e0;
     const floor = Number(this.env.SMRITI_EMBED_FLOOR);
-    const common = { ...(this.env.SMRITI_BRAIN === "off" ? { brain: false } : {}), ...(embed ? { embed, dim: Math.min((embed.vector ?? embed.vectors[0]).length, dimsCap(this.env)) } : {}), ...(readVars(this.env) ? { read: readVars(this.env) } : {}), ...(Number.isFinite(floor) && this.env.SMRITI_EMBED_FLOOR ? { floor } : {}), ...(this.relay.configured ? { delete_webhook: true } : {}), ...(this.env.SMRITI_FACT_SUBJECTS === "all" ? { all_subjects: true } : {}) };
+    const common = { ...(this.env.SMRITI_BRAIN === "off" ? { brain: false } : {}), ...(embed ? { embed, dim: Math.min((embed.vector ?? embed.vectors[0]).length, dimsCap(this.env)) } : {}), ...(readVars(this.env) ? { read: readVars(this.env) } : {}), ...(Number.isFinite(floor) && this.env.SMRITI_EMBED_FLOOR ? { floor } : {}), ...(this.relay.configured ? { delete_webhook: true } : {}), ...(this.env.SMRITI_FACT_SUBJECTS === "all" ? { all_subjects: true } : {}), ...(this.env.SMRITI_LABEL_ORDER ? { label_order: this.env.SMRITI_LABEL_ORDER } : {}) };
     let chat;
-    if (reranks(this.env) && want?.query) { // the wasm says what would be scored, the model scores it, the call is then run with the scores
-      const ask = await this.#wasm({ op: "rerank_ask", scopes, body, ...common });
+    // The wasm says what would be scored, the model scores it, the call is then run with the scores. Under hooks this waits for
+    // their answer: only what is inside the scope they gave is sent to the model.
+    const rerank = reranks(this.env) && want?.query ? async (scope) => {
+      const ask = await this.#wasm({ op: "rerank_ask", scopes, body, ...common, ...(scope ? { scope } : {}) });
       const r0 = performance.now();
       const scored = ask.texts?.length > 1 ? await rerankScores(this.env, ask.query, ask.texts, this.#at()) : null;
       embedMs += performance.now() - r0;
       if (scored) common.rerank = scored;
-    }
+    } : undefined;
     const hooks = hooksOf(this.env, store);
     if (hooks.length) { // hooks are configured: ask them first (hooks.mjs), then run the call with their answers
-      const ask = want?.answer ? { question: want.question } : undefined;
+      const ask = want?.answer ? { question: want.question, scope: want.scope } : undefined;
       const c0 = performance.now();
-      const { out, chat: text } = await hookedRpc(hooks, principal, (o) => this.#wasm(o), { scopes, body, common, answer: ask, client,
+      const { out, chat: text } = await hookedRpc(hooks, principal, (o) => this.#wasm(o), { scopes, body, common, answer: ask, client, rerank,
         chat: async (messages) => { let t = await chatText(this.env, messages, 1200, this.#extras(), "chat", this.#at());
           if (t !== undefined && !this.#wasm({ op: "answer_ok", reply: t }).ok) t = await chatText(this.env, messages, 1200, this.#extras(), "chat", this.#at());
           return t; } });
       if (text !== undefined) embedMs += performance.now() - c0;
       return await this.#finish(out, embed, embedMs);
     }
+    await rerank?.();
     if (want?.answer) { // retrieval first (the wasm), then the model call (async, here), then the check (the wasm again)
-      const prep = await this.#wasm({ op: "answer_prepare", question: want.question, ...common });
+      const prep = await this.#wasm({ op: "answer_prepare", question: want.question, ...(want.scope ? { scope: want.scope } : {}), ...common });
       if (!prep.err && prep.notes > 0) { const c0 = performance.now(); chat = await chatText(this.env, prep.messages, 1200, this.#extras(), "chat", this.#at());
         if (chat !== undefined && !this.#wasm({ op: "answer_ok", reply: chat }).ok) { console.log(`chat: reply of ${chat.length} chars not in the expected form, retrying once`); chat = await chatText(this.env, prep.messages, 1200, this.#extras(), "chat", this.#at()); }
         if (this.env.SMRITI_TEST_OPS === "1") console.log(`answer-test: today=${JSON.stringify(/Today is [^.]*\./.exec(JSON.stringify(prep.messages))?.[0] ?? null)} reply=${JSON.stringify(chat)}`); // proofs only: never in a real run

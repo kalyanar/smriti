@@ -73,9 +73,12 @@ const narrowList = (a, b) => (a == null ? b : b == null ? a : a.filter((x) => b.
 export function narrow(a, b) {
   if (!a) return b ?? undefined;
   if (!b) return a;
-  return { subjects: narrowList(a.subjects, b.subjects), kinds: narrowList(a.kinds, b.kinds) };
+  // A note must pass one rule of each side: the first list of rules stays `any_of`, the others are kept beside it.
+  const groups = [a, b].flatMap((s) => [...(s.any_of != null ? [s.any_of] : []), ...(s.and_any_of ?? [])]);
+  const [any_of, ...rest] = groups;
+  return { subjects: narrowList(a.subjects, b.subjects), kinds: narrowList(a.kinds, b.kinds), ...(any_of != null ? { any_of } : {}), ...(rest.length ? { and_any_of: rest } : {}) };
 }
-const isScope = (s) => s && (s.subjects != null || s.kinds != null);
+const isScope = (s) => s && (s.subjects != null || s.kinds != null || s.any_of != null || s.and_any_of != null);
 
 /// The optional `client` field of a hook request: which client is behind the connection (an OAuth client id); absent when unknown.
 const who = (client) => (client ? { client: String(client).slice(0, 256) } : {});
@@ -114,7 +117,7 @@ async function before(entries, principal, op, client) {
       return { ...st, deny: `hook ${e.id} gave no verdict` };
     }
     if (r.args && typeof r.args === "object" && !Array.isArray(r.args)) { st.args = r.args; st.changed = true; }
-    if (isScope(r.scope)) st.scope = narrow(st.scope, { subjects: r.scope.subjects ?? undefined, kinds: r.scope.kinds ?? undefined });
+    if (isScope(r.scope)) st.scope = narrow(st.scope, { subjects: r.scope.subjects ?? undefined, kinds: r.scope.kinds ?? undefined, any_of: r.scope.any_of ?? undefined, and_any_of: r.scope.and_any_of ?? undefined });
     st.allowed.push(e);
   }
   return st;
@@ -154,13 +157,16 @@ async function afterNotes(st, principal, name, notes, client) {
 /// Runs one MCP message under the list. `wasm(obj)` calls the object's wasm; `common` is what every call carries; `answer` is `{question}`
 /// when the message is a `memory_answer`, and `chat(messages)` makes the (async) model call.
 /// Returns `{out, chat}`: the wasm's reply (already narrowed by the hooks' `after`) and the model's text.
-export async function hookedRpc(entries, principal, wasm, { scopes, body, common, answer, chat, client }) {
+export async function hookedRpc(entries, principal, wasm, { scopes, body, common, answer, chat, client, rerank }) {
   // 1. what the message would do
   const plan = await wasm({ op: "hook_plan", scopes, body, hooks: {}, ...common });
   if (plan.err) throw new Error(plan.err);
   // 2. the chain, for each call
   const states = [];
   for (const op of plan.ops) states.push(await before(entries, principal, op, client));
+  // A read's candidates are scored under the scope the hooks gave it.
+  const reading = states.find((s) => (s.name === "memory_search" || s.name === "memory_answer") && !s.deny);
+  if (reading) await rerank?.(reading.scope);
   // 3. memory_answer: which notes may reach the model
   let answerKeys = null, text;
   const answering = states.find((s) => s.name === "memory_answer" && !s.deny);
@@ -168,12 +174,13 @@ export async function hookedRpc(entries, principal, wasm, { scopes, body, common
   if (answer && answering) {
     if (typeof answering.args?.question === "string") question = answering.args.question;
     const auth = { scope: answering.scope };
-    const cand = await wasm({ op: "answer_prepare", question, auth: { ...auth, candidates: true }, ...common });
+    const own = answer.scope ? { scope: answer.scope } : {};
+    const cand = await wasm({ op: "answer_prepare", question, ...own, auth: { ...auth, candidates: true }, ...common });
     if (!cand.err) {
       let notes = cand.candidates.map((c) => ({ key: c.id, kind: c.kind, subject: c.subject, text: "" }));
       notes = await afterNotes(answering, principal, "memory_answer", notes, client);
       answerKeys = notes.map((n) => n.key);
-      const prep = await wasm({ op: "answer_prepare", question, auth: { ...auth, results: answerKeys }, ...common });
+      const prep = await wasm({ op: "answer_prepare", question, ...own, auth: { ...auth, results: answerKeys }, ...common });
       if (!prep.err && prep.notes > 0) text = await chat(prep.messages);
     }
   }

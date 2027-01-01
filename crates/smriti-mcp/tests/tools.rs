@@ -577,14 +577,14 @@ fn every_accepted_argument_is_in_the_schema() {
         ("memory_item", &["key", "scope"]),
         ("memory_export", &["after", "limit", "scope", "since", "until", "time_of_day"]),
         ("memory_answer", &["question", "mode", "context", "read", "read_mode", "include_unverified", "scope"]),
-        ("memory_pages", &["slug"]),
-        ("memory_people", &[]),
-        ("memory_facts", &["limit"]),
+        ("memory_pages", &["slug", "scope"]),
+        ("memory_people", &["scope"]),
+        ("memory_facts", &["limit", "scope"]),
         ("memory_import_chat", &["text", "me", "assistants", "date_order", "from_line", "unit", "window", "overlap"]),
         ("memory_resolve", &["id", "side"]),
         ("memory_person", &["action", "person", "into"]),
-        ("memory_remember", &["text", "kind", "at", "subject", "notes", "facts", "take_lens"]),
-        ("memory_update", &["key", "text"]),
+        ("memory_remember", &["text", "kind", "at", "subject", "notes", "facts", "take_lens", "author", "label", "origin"]),
+        ("memory_update", &["key", "text", "label"]),
         ("memory_forget", &["key"]),
         ("memory_erase", &["confirm"]),
         ("memory_hint", &["kind", "take_lens", "instruction", "only"]),
@@ -604,7 +604,7 @@ fn every_accepted_argument_is_in_the_schema() {
     }
     // Per note of `notes`.
     let item = tools.iter().find(|t| t["name"] == "memory_remember").unwrap()["inputSchema"]["properties"]["notes"]["items"]["properties"].clone();
-    for a in ["text", "kind", "subject", "at"] {
+    for a in ["text", "kind", "subject", "at", "author", "label", "origin"] {
         assert!(item.get(a).is_some(), "notes[].{a} missing from the schema");
     }
     // Nothing in the handler's source reads an argument name the table does not list (a new argument must be added to both).

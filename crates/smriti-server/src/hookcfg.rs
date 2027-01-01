@@ -133,7 +133,7 @@ pub fn instantiate_for(specs: &[Spec], store: &str) -> Vec<Box<dyn Hook>> {
 }
 
 fn scope_json(s: &Option<Scope>) -> Value {
-    s.as_ref().map_or(Value::Null, |s| json!({"subjects": s.subjects, "kinds": s.kinds}))
+    s.as_ref().map_or(Value::Null, smriti_mcp::access::scope_value)
 }
 fn op_json(op: &Op) -> Value {
     json!({"name": op.name, "args": op.args, "targets": op.targets.iter().map(|t| json!({"kind": t.kind, "subject": t.subject, "id": t.id})).collect::<Vec<_>>(), "scope": scope_json(&op.scope)})
@@ -171,8 +171,16 @@ impl Hook for HttpHook {
                 if r["args"].is_object() {
                     op.args = r["args"].clone();
                 }
-                if r["scope"]["subjects"].is_array() || r["scope"]["kinds"].is_array() {
-                    let s = Scope { subjects: list(&r["scope"]["subjects"]), kinds: list(&r["scope"]["kinds"]), ..Scope::default() };
+                let ruled = !r["scope"]["any_of"].is_null() || !r["scope"]["and_any_of"].is_null();
+                if ruled || r["scope"]["subjects"].is_array() || r["scope"]["kinds"].is_array() {
+                    let mut s = Scope { subjects: list(&r["scope"]["subjects"]), kinds: list(&r["scope"]["kinds"]), ..Scope::default() };
+                    if ruled {
+                        // A rule that cannot be read refuses the call, whatever the hook's failure policy: it was meant to hide notes.
+                        match smriti_mcp::access::parse_scope(&json!({"any_of": r["scope"]["any_of"], "and_any_of": r["scope"]["and_any_of"]})) {
+                            Ok(Some(rules)) => s.any_of = rules.any_of,
+                            _ => return Verdict::Deny(format!("hook {} gave a scope that cannot be read", self.0.id)),
+                        }
+                    }
                     op.scope = Some(match &op.scope { Some(c) => c.narrow(&s), None => s });
                 }
                 Verdict::Allow

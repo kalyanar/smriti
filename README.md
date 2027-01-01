@@ -170,16 +170,16 @@ Fifteen tools, one copy of the code on both hosts. Scope is what the sign-in mus
 
 | Tool | Scope | Arguments (`*` required) | What it does |
 |---|---|---|---|
-| `memory_remember` | write | `text`, `kind`, `subject`, `at`, `notes`, `facts`, `take_lens` | Store a note. `subject` says whose note it is (lowercase letters, digits, `.`, `-`, `_`; default `me`). `notes`: up to 100 notes at once, each with `text*`, `kind`, `subject`, `at`. |
-| `memory_update` | write | `key*`, `text*` | Replace a note's text; the old version stays as history. |
+| `memory_remember` | write | `text`, `kind`, `subject`, `at`, `author`, `label`, `origin`, `notes`, `facts`, `take_lens` | Store a note. `subject` says whose note it is (lowercase letters, digits, `.`, `-`, `_`; default `me`). `notes`: up to 100 notes at once, each with `text*`, `kind`, `subject`, `at`, `author`, `label`, `origin`. |
+| `memory_update` | write | `key*`, `text`, `label` | Replace a note's text (the old version stays as history), or with `label` alone, set the label of every version. |
 | `memory_forget` | write | `key*` | Destroy a note and every older version; only a tombstone key remains. |
 | `memory_search` | read | `query*`, `limit`, `read`, `mode`, `context`, `today`, `scope`, `since`, `until`, `time_of_day` | By default the dated facts first, then short pieces of the best notes (`read`); matches by keyword (and by meaning with an embedding model). `since` (inclusive) and `until` (exclusive) are ISO dates or times and limit the search to a period ("since October", "last week"); `time_of_day` ("15:00-17:00", UTC) to a part of the day. A note's time is its `at` if it was given one, else when it was written. |
 | `memory_item` | read | `key*`, `scope` | One note with its state, and the key that replaced it. |
 | `memory_export` | read | `after`, `limit`, `scope`, `since`, `until`, `time_of_day` | Every note, a page at a time (`next` is the following `after`). |
 | `memory_answer` | read | `question*`, `read`, `read_mode`, `mode`, `context`, `include_unverified`, `scope` | Cited answer from your notes; "not recorded" when unsupported. Needs a chat model. |
-| `memory_pages` | read | `slug` | The brain's pages (people, you, a profile); with a slug, one page in full. |
-| `memory_people` | read | none | People the brain knows, with how many notes name each. |
-| `memory_facts` | read | `limit` | Facts read from notes, with quotes, and the contradictions found. |
+| `memory_pages` | read | `slug`, `scope` | The brain's pages (people, you, a profile); with a slug, one page in full. |
+| `memory_people` | read | `scope` | People the brain knows, with how many notes name each. |
+| `memory_facts` | read | `limit`, `scope` | Facts read from notes, with quotes, and the contradictions found. |
 | `memory_import_chat` | write | `text*`, `me`, `assistants`, `date_order`, `from_line`, `unit`, `window`, `overlap` | Import a WhatsApp export (500 messages per call; continue at `next_line`). |
 | `memory_resolve` | write | `id*`, `side*` (`a`, `b`, `both`) | Settle a contradiction. |
 | `memory_person` | write | `action*` (`confirm`, `remove`, `merge`), `person*`, `into` | Settle who is a person. |
@@ -187,7 +187,8 @@ Fifteen tools, one copy of the code on both hosts. Scope is what the sign-in mus
 | `memory_erase` | admin | `confirm*` | Destroy the whole store. Needs the phrase `erase everything`. |
 
 `scope` (on the read tools) is `{"subjects": [..], "kinds": [..]}`: it limits this one call and can only narrow what the connection may
-see. Hooks can narrow it too, never widen it. Add-on crates can add tools next to these ([docs/HOOKS.md](docs/HOOKS.md)).
+see. Hooks can narrow it too, never widen it. A scope can also carry `any_of` rules over the author, subject, label and origin a host
+sets on notes ([docs/HOOKS.md](docs/HOOKS.md#labels-and-the-scope-filter)). Add-on crates can add tools next to these ([docs/HOOKS.md](docs/HOOKS.md)).
 
 ## Configuration reference
 

@@ -68,8 +68,8 @@ pub fn step(db: &mut dyn Db, names: &Names, now_ms: i64) -> Result<(i64, i64)> {
         let dated = i64::from(matches!(t(r, 5).as_str(), "event" | "commitment"));
         let group = rows(
             db,
-            "SELECT id, status, valid_from_ms, source, span, confidence FROM smr_fact WHERE subject = ?1 AND entity = ?2 AND attributed_to = ?3 AND section = ?4 AND value_hash = ?5 \
-             AND status IN ('proposed', 'confirmed') AND id <= ?6 AND (?7 = 0 OR valid_from_ms / ?9 = ?8 / ?9) ORDER BY id",
+            &alloc::format!("SELECT id, status, valid_from_ms, source, span, confidence FROM smr_fact WHERE subject = ?1 AND entity = ?2 AND attributed_to = ?3 AND section = ?4 AND value_hash = ?5 \
+             AND status IN ('proposed', 'confirmed') AND id <= ?6 AND (?7 = 0 OR valid_from_ms / ?9 = ?8 / ?9) AND {} = {} ORDER BY id", crate::store::group_sql("smr_fact.source"), crate::store::group_sql("(SELECT k.source FROM smr_fact k WHERE k.id = ?6)")),
             &[s.into(), t(r, 1).as_str().into(), t(r, 2).as_str().into(), t(r, 3).as_str().into(), t(r, 4).as_str().into(), n(r, 0).into(), dated.into(), n(r, 6).into(), DAY_MS.into()],
         )?;
         out.0 += merge_group(db, s, "fact", "attributed_to", &group, now_ms)?;
@@ -85,8 +85,8 @@ pub fn step(db: &mut dyn Db, names: &Names, now_ms: i64) -> Result<(i64, i64)> {
         }
         let group = rows(
             db,
-            "SELECT id, status, since_ms, source, span, weight FROM smr_take WHERE subject = ?1 AND holder = ?2 AND entity = ?3 AND section = ?4 AND value_hash = ?5 AND reported_by = ?6 \
-             AND status IN ('proposed', 'confirmed') AND active = 1 AND id <= ?7 ORDER BY id",
+            &alloc::format!("SELECT id, status, since_ms, source, span, weight FROM smr_take WHERE subject = ?1 AND holder = ?2 AND entity = ?3 AND section = ?4 AND value_hash = ?5 AND reported_by = ?6 \
+             AND status IN ('proposed', 'confirmed') AND active = 1 AND id <= ?7 AND {} = {} ORDER BY id", crate::store::group_sql("smr_take.source"), crate::store::group_sql("(SELECT k.source FROM smr_take k WHERE k.id = ?7)")),
             &[s.into(), t(r, 1).as_str().into(), t(r, 2).as_str().into(), t(r, 3).as_str().into(), t(r, 4).as_str().into(), t(r, 5).as_str().into(), n(r, 0).into()],
         )?;
         out.1 += merge_group(db, s, "take", "holder", &group, now_ms)?;
