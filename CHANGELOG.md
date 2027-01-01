@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.5
 
 - **Host-set labels and a scope filter**: notes take an `author`, a `label` and an `origin`, set by the host and returned by item, search,
   export and a store move; `memory_update {key, label}` changes a label alone. A scope may carry `any_of` rules over authors, subjects,
@@ -13,6 +13,7 @@
 - Existing stores gain the three columns, empty, when opened.
 - For library users: `Scope` has a new field `any_of`, `Item` and `Hit` have `marks`, and `Env` has `label_order` (defaulted). An add-on that
   filtered with `Scope::allows` must use `allows_note` or `Scope::clause`.
+- The crates and the Worker package are version 0.7.5.
 
 ## 0.7.4
 
